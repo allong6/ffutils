@@ -10,7 +10,7 @@ import (
 // TranscodeOptions 转码/转格式参数，零值字段表示保持原样或使用默认。
 type TranscodeOptions struct {
 	// TrimStart/TrimEnd 只处理该时间范围内的内容（秒）；TrimEnd<=0 表示到结尾。
-	// 转码场景下基于 -ss/-t 放在 -i 之前做快速 seek。
+	// -ss 放在 -i 之前做快速 seek，-t 限定输出时长。
 	TrimStart float64
 	TrimEnd   float64
 
@@ -31,6 +31,10 @@ type TranscodeOptions struct {
 	PixFmt string
 	// VideoBitrate 目标视频码率（如 "2M"），libx264/libx265 同时设置 CRF 时优先 CRF
 	VideoBitrate string
+	// MaxRate 与 BufSize 成对设置视频码率上限与缓冲区，如 "4M"、"8M"。Since v1.9.0.
+	MaxRate, BufSize string
+	// RateControl 显式选择硬编 cbr 或 vbr，空值保持编码器默认策略。Since v1.9.0.
+	RateControl string
 	// CRF 仅对 libx264/libx265 生效，建议 18~28，越小质量越高，0 表示不启用
 	CRF int
 	// Preset 仅对 libx264/libx265 生效，见 Preset 常量组；默认 PresetMedium
@@ -79,8 +83,12 @@ type VideoEncoding struct {
 	Filter       string
 	PixFmt       string
 	VideoBitrate string
-	CRF          int
-	Preset       Preset
+	// MaxRate、BufSize 为实际传给编码器的限速参数。Since v1.9.0.
+	MaxRate, BufSize string
+	// RateControl 为请求的码控方式 default、bitrate、crf、copy、cbr 或 vbr，不推断驱动内部模式。Since v1.9.0.
+	RateControl string
+	CRF         int
+	Preset      Preset
 }
 
 // videoEncoding 是预览、实际执行和预检共用的参数选择逻辑。
@@ -90,7 +98,7 @@ func (o TranscodeOptions) videoEncoding(output string) VideoEncoding {
 		v, _ := defaultCodecFor(output)
 		codec = VideoCodec(v)
 	}
-	v := VideoEncoding{Codec: codec}
+	v := VideoEncoding{Codec: codec, RateControl: "copy"}
 	if codec == VideoCopy {
 		return v
 	}
@@ -113,6 +121,7 @@ func (o TranscodeOptions) videoEncoding(output string) VideoEncoding {
 		v.PixFmt = "nv12"
 	}
 	v.VideoBitrate = o.VideoBitrate
+	v.MaxRate, v.BufSize = o.MaxRate, o.BufSize
 	if codec == VideoH264 || codec == VideoH265 {
 		v.Preset = Preset(orDefault(string(o.Preset), string(PresetMedium)))
 		if o.CRF > 0 {
@@ -120,6 +129,7 @@ func (o TranscodeOptions) videoEncoding(output string) VideoEncoding {
 			v.VideoBitrate = ""
 		}
 	}
+	v.setRateControl(o.RateControl)
 	return v
 }
 
@@ -138,6 +148,12 @@ func (v VideoEncoding) videoArgs() []string {
 	if v.VideoBitrate != "" {
 		args = append(args, "-b:v", v.VideoBitrate)
 	}
+	if v.MaxRate != "" {
+		args = append(args, "-maxrate:v", v.MaxRate, "-bufsize:v", v.BufSize)
+	}
+	if flag, value := v.rcOption(); flag != "" {
+		args = append(args, flag, value)
+	}
 	if v.PixFmt != "" && !v.Codec.isVAAPI() {
 		args = append(args, "-pix_fmt", v.PixFmt)
 	}
@@ -149,7 +165,7 @@ func (o TranscodeOptions) inputArgs(input string, v VideoEncoding) []string {
 	if o.TrimStart > 0 {
 		args = append(args, "-ss", fmt.Sprintf("%.3f", o.TrimStart))
 	}
-	args = append(args, "-i", input)
+	args = append(args, "-i", cleanMedia(input))
 	if duration := o.TrimEnd - max(0, o.TrimStart); duration > 0 {
 		args = append(args, "-t", fmt.Sprintf("%.3f", duration))
 	}
@@ -163,7 +179,7 @@ func (o TranscodeOptions) transcodeArgs(input, output string, v VideoEncoding) [
 		_, acodec = defaultCodecFor(output)
 	}
 	switch {
-	case o.Mute:
+	case o.Mute || acodec == "":
 		args = append(args, "-an")
 	case acodec == "copy":
 		args = append(args, "-c:a", "copy")
@@ -174,14 +190,18 @@ func (o TranscodeOptions) transcodeArgs(input, output string, v VideoEncoding) [
 		}
 	}
 	args = append(args, o.ExtraArgs...)
-	return append(args, "-y", output)
+	return append(args, "-y", cleanMedia(output))
 }
 
 // Transcode 转码/转格式，按输出扩展名推断封装和默认编码器。设置 OnProgress 获取进度。
 // 自 v1.7.0 起 VAAPI 自动初始化设备并在软件滤镜后上传 NV12 帧。
+// 自 v1.9.0 起校验剪辑区间，支持 MaxRate/BufSize，普通单文件验证成功后替换目标。
 // 自 v1.8.0 起可指定 PixFmt；失败时可用 errors.As 取得 *EncodeError。库不自动重试。
 func (f *FFmpeg) Transcode(input string, opts TranscodeOptions, output string) error {
 	v := opts.videoEncoding(output)
+	if err := opts.validate(); err != nil {
+		return beforeRun(v.Codec, StageOptions, err)
+	}
 	if err := (encoderPrep{device: v.Device}).validate(f.Dir, opts.PixFmt, opts.ExtraArgs); err != nil {
 		return encodeFailure(v.Codec, "", err, OutputUntouched, "", "")
 	}
@@ -195,12 +215,7 @@ func (f *FFmpeg) Transcode(input string, opts TranscodeOptions, output string) e
 			}
 		}
 	}
-	snapshot := f.snapshotOutput(output)
-	log, err := f.runProgress(args, total, opts.OnProgress)
-	if err == nil {
-		return nil
-	}
-	return encodeFailure(v.Codec, log, err, snapshot.after(), input, output)
+	return f.writeMedia(args, outputConfig{codec: v.Codec, pixFmt: opts.PixFmt, extra: len(opts.ExtraArgs) > 0, progress: opts.OnProgress, duration: total})
 }
 
 // Remux 仅更换封装格式（如 mp4 -> mkv），音视频流均不重编码，速度极快。
@@ -225,11 +240,23 @@ func (f *FFmpeg) Mute(input, output string) error {
 	return f.Transcode(input, TranscodeOptions{VideoCodec: "copy", Mute: true}, output)
 }
 
+// 自 v1.9.0 起探测失败或视频时长未知时直接返回错误。
 // ReplaceAudio 用指定音频替换视频的原音轨（不重编码视频）。
 // loopAudio 为 true 时音频短于视频则循环铺满；false 时音频短于视频
 // 静音填充到视频结尾（成片时长以视频为准——曾用 -shortest 把成片截到
 // 配乐长度，配乐 8s + 视频 18s 产出 8s 成片）。
 func (f *FFmpeg) ReplaceAudio(video, audio string, loopAudio bool, output string, enc EncodeOptions) error {
+	if err := validateRates(VideoCopy, enc.MaxRate, enc.BufSize, enc.VideoBitrate, enc.RateControl); err != nil {
+		return beforeRun(VideoCopy, StageOptions, err)
+	}
+	info, err := f.videoInput(video, VideoCopy)
+	if err != nil {
+		return err
+	}
+	duration := info.Video.Duration
+	if !finite(duration) || duration < 0.001 {
+		return beforeRun(VideoCopy, StageInput, fmt.Errorf("无法确定视频时长"))
+	}
 	args := []string{"-i", video}
 	if loopAudio {
 		// -stream_loop 要求放在对应 -i 之前
@@ -246,12 +273,8 @@ func (f *FFmpeg) ReplaceAudio(video, audio string, loopAudio bool, output string
 		"-ar", itoa(enc.audioRate()))
 	// 两种模式都必须显式截到视频时长：-shortest 对 filter 侧无限流
 	// （loop/apad）的停机行为随版本不同（8.x 不再触发），不能依赖
-	if info, err := f.Probe(video); err == nil && info.Duration > 0 {
-		args = append(args, "-t", fmt.Sprintf("%.3f", info.Duration))
-	}
-	args = append(args, "-y", output)
-	_, err := f.run(f.ffmpegBin(), args)
-	return err
+	args = append(args, "-t", fmt.Sprintf("%.3f", duration), "-y", output)
+	return f.writeMedia(args, outputConfig{codec: VideoCopy, progress: enc.OnProgress, duration: duration})
 }
 
 // Speed 调整整条音视频的播放速度（0.5~2.0 之外的倍率可能需要多级 filter，不建议）。
@@ -268,18 +291,15 @@ func (f *FFmpeg) SpeedRange(input string, start, end, speed float64, output stri
 	return f.SpeedOpts(input, speed, PlayOptions{Start: start, End: end}, output, enc)
 }
 
+// 自 v1.9.0 起探测失败返回错误，支持结构化失败与取消。
 // SpeedOpts 变速完整版：区间 + 宽度/帧率（作为视频链前置滤镜）。
 // 自 v1.7.0 起支持 VAAPI。
 // Since v1.0.0.
 func (f *FFmpeg) SpeedOpts(input string, speed float64, p PlayOptions, output string, enc EncodeOptions) error {
-	if speed <= 0 || speed == 1 {
-		return fmt.Errorf("倍率必须为正且不等于 1: %v", speed)
-	}
-	if enc.VideoCodec == "copy" {
-		// 变速必须重编码
+	if enc.VideoCodec == VideoCopy {
 		enc.VideoCodec = ""
 	}
-	return f.runPlay(input, output, p, enc, fmt.Sprintf("setpts=%.6f*PTS", 1/speed), fmt.Sprintf("atempo=%.6f", speed))
+	return f.runChain(enc, output, f.buildSpeed(input, speed, p, enc))
 }
 
 // seekArgs 生成放在 -i 之前的快速 seek 参数（转码场景：关键帧定位后
@@ -336,10 +356,14 @@ func (f *FFmpeg) ToGIF(input string, start, end float64, width int, fps int, out
 	return f.ToGIFWith(input, start, end, GIFOptions{Width: width, Fps: fps}, output)
 }
 
+// 自 v1.9.0 起每次创建独立的临时调色板。
 // ToGIFWith 带完整质量参数的 GIF 转换（调色板两步法）。
 // o 的零值字段取默认；Dither 为非 bayer 算法时 BayerScale 被忽略。
 // Since v1.0.0（旧 ToGIF 保持兼容，转调本方法）。
 func (f *FFmpeg) ToGIFWith(input string, start, end float64, o GIFOptions, output string) error {
+	if err := validateRange(start, end); err != nil {
+		return err
+	}
 	o = o.withDefaults()
 	if !o.Dither.valid() {
 		return fmt.Errorf("未知抖动算法: %q（可选值见 Dither 常量组）", string(o.Dither))
@@ -356,14 +380,22 @@ func (f *FFmpeg) ToGIFWith(input string, start, end float64, o GIFOptions, outpu
 		vf += fmt.Sprintf(",scale=%d:-1:flags=lanczos", o.Width)
 	}
 	// 第一步：生成调色板（stats_mode=diff 动图友好；max_colors 降色）
-	palette := output + ".palette.png"
+	tmp, err := os.CreateTemp("", "ffutils-*.palette.png")
+	if err != nil {
+		return err
+	}
+	palette := tmp.Name()
+	defer os.Remove(palette)
+	if err = tmp.Close(); err != nil {
+		return err
+	}
 	args := append(seek, "-i", input, "-vf",
 		fmt.Sprintf("%s,palettegen=stats_mode=diff:max_colors=%d", vf, o.MaxColors),
 		"-y", palette)
 	if _, err := f.run(f.ffmpegBin(), args); err != nil {
 		return err
 	}
-	defer func() { _ = os.Remove(palette) }()
+
 	// 第二步：用调色板映射颜色（bayer 有序抖动，bayer_scale 越大抖动越轻越好压缩）
 	paletteUse := fmt.Sprintf("paletteuse=dither=%s", o.Dither)
 	if o.Dither == DitherBayer {
@@ -372,8 +404,7 @@ func (f *FFmpeg) ToGIFWith(input string, start, end float64, o GIFOptions, outpu
 	args = append([]string{}, seek...)
 	args = append(args, "-i", input, "-i", palette,
 		"-lavfi", vf+" [x]; [x][1:v] "+paletteUse, "-y", output)
-	_, err := f.run(f.ffmpegBin(), args)
-	return err
+	return f.writeMedia(args, outputConfig{codec: "gif"})
 }
 
 func itoa(n int) string {
@@ -388,7 +419,8 @@ func orDefaultInt(v, def int) int {
 }
 
 // TranscodeCommand 返回 Transcode 将执行的完整 ffmpeg 参数串（不含可执行
-// 文件路径本身），供 GUI 做"命令预览"。注意：实际执行时若设置了
+// 文件路径本身），供 GUI 做"命令预览"。自 v1.9.0 起显示逻辑目标，实际执行的
+// 普通文件使用临时路径和空输出检查。实际执行时若设置了
 // OnProgress，还会附加 -nostats -progress pipe:1，预览串中不含这两项。
 // 自 v1.7.0 起包含 VAAPI 设备和上传参数，预览不检查设备是否存在。
 func (f *FFmpeg) TranscodeCommand(input string, opts TranscodeOptions, output string) string {

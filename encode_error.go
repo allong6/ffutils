@@ -27,6 +27,8 @@ type EncodeStage string
 
 // 转码失败阶段。无法归因时保留 StageUnknown。Since v1.8.0.
 const (
+	// StageEmptyOutput 表示未生成媒体数据且没有更具体的失败阶段。Since v1.9.0.
+	StageEmptyOutput EncodeStage = "empty_output"
 	StageUnknown     EncodeStage = "unknown"
 	StageOptions     EncodeStage = "options"
 	StageStart       EncodeStage = "start"
@@ -49,7 +51,7 @@ const (
 	OutputTouched   OutputState = "touched"
 )
 
-// EncodeError 是 Transcode 和 PreflightTranscode 的失败详情。
+// EncodeError 是转码与预检的失败详情。自 v1.9.0 起也用于播放、滤镜与合成等任务。
 // 用 errors.As 读取阶段和输出状态，errors.Is 仍能匹配原始错误。
 // Reason 仅在有明确探测原因时提供，不能单独作为重试依据。Since v1.8.0.
 type EncodeError struct {
@@ -142,10 +144,17 @@ func encodeFailure(codec VideoCodec, log string, err error, output OutputState, 
 	default:
 		e.Stage, e.Reason = diagnoseEncoding(codec, log, inputPath, outputPath)
 		if e.Reason == "" && (e.Stage == StageDeviceInit || e.Stage == StageEncoderInit) {
-			_, reason := probeFailure(log, err)
+			_, reason := probeFailure(diagnosticLines(log, inputPath, outputPath), err)
 			if reason != ProbeEncoderMissing {
 				e.Reason = reason
 			}
+		}
+	}
+	// FFmpeg 8 的空输出提示也会跟在设备或编码失败后，仅作为最后的判断依据。
+	if e.Stage == StageUnknown && (errors.Is(err, ErrEmptyOutput) || emptyOutputLog(diagnosticLines(log, inputPath, outputPath))) {
+		e.Stage = StageEmptyOutput
+		if !errors.Is(err, ErrEmptyOutput) {
+			e.Err = errors.Join(ErrEmptyOutput, err)
 		}
 	}
 	// -progress 的最后一组计数可能挤掉 run 错误文本中的根因，额外保留上下文。
@@ -159,14 +168,16 @@ func diagnoseEncoding(codec VideoCodec, log, inputPath, outputPath string) (Enco
 	// 4.4 可能仅报告“路径: 系统错误”。匹配完整参数，不能仅凭权限或缺失猜输入输出。
 	for _, line := range strings.Split(log, "\n") {
 		line = strings.TrimSuffix(line, "\r")
-		if inputPath != "" && strings.HasPrefix(line, inputPath+": ") {
-			return StageInput, ""
+		for _, p := range strings.Split(inputPath, "\n") {
+			if p != "" && strings.HasPrefix(line, p+": ") {
+				return StageInput, ""
+			}
 		}
 		if outputPath != "" && strings.HasPrefix(line, outputPath+": ") {
 			return StageWrite, ""
 		}
 	}
-	log = strings.ToLower(log)
+	log = diagnosticLines(log, inputPath, outputPath)
 	contains := func(parts ...string) bool {
 		for _, part := range parts {
 			if strings.Contains(log, part) {
@@ -239,4 +250,24 @@ func diagnoseEncoding(codec VideoCodec, log, inputPath, outputPath string) (Enco
 		}
 	}
 	return stage, ""
+}
+
+// 参数、流说明和元数据不属于诊断，尤其不能把文件名当作错误原因。
+func diagnosticLines(log, inputs, output string) string {
+	paths := append(strings.Split(inputs, "\n"), output)
+	var b strings.Builder
+	for _, line := range strings.Split(log, "\n") {
+		if strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "Input #") || strings.HasPrefix(line, "Output #") ||
+			strings.HasPrefix(line, "  Stream #") || strings.HasPrefix(line, "  Metadata:") {
+			continue
+		}
+		for _, path := range paths {
+			if path != "" && path != "-" {
+				line = strings.ReplaceAll(line, path, "<media>")
+			}
+		}
+		b.WriteString(strings.ToLower(line))
+		b.WriteByte('\n')
+	}
+	return b.String()
 }

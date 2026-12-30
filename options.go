@@ -1,11 +1,13 @@
 package ffutils
 
 import (
-	"strconv"
+	"fmt"
+	"regexp"
 	"strings"
 )
 
 // EncodeOptions 描述输出编码参数，零值字段使用默认值。
+// 自 v1.9.0 起显式设置的 H.265 CRF、Preset 生效，普通文件仅在任务成功时替换。
 // 自 v1.7.0 起 VAAPI 视频编码支持 Speed / Reverse 系列，其他视频重编码操作返回 ErrVAAPIUnsupported。
 type EncodeOptions struct {
 	// VideoCodec 视频编码器，见 VideoCodec 常量组；默认 VideoH264，
@@ -24,6 +26,12 @@ type EncodeOptions struct {
 	AudioRate int
 	// CRF 恒定质量，0 表示不指定
 	CRF int
+	// VideoBitrate、MaxRate、BufSize 与 TranscodeOptions 同义。Since v1.9.0.
+	VideoBitrate, MaxRate, BufSize string
+	// RateControl 仅显式硬编 cbr 或 vbr，空值保留编码器默认策略。Since v1.9.0.
+	RateControl string
+	// OnProgress 处理链进度与取消回调，未知时长时 Percent 为 0。Since v1.9.0.
+	OnProgress ProgressFunc `json:"-"`
 	// ExtraArgs 逃生舱：追加到命令末尾（输出文件之前）的任意参数
 	ExtraArgs []string
 }
@@ -56,27 +64,109 @@ func orDefault(v, def string) string {
 
 // outputArgs 生成通用的输出参数段（编码 + 覆盖）。
 func (o EncodeOptions) outputArgs() []string {
-	args := make([]string, 0, 16)
-	if o.VideoCodec == VideoCopy {
-		args = append(args, "-c:v", "copy")
-	} else {
-		args = append(args, "-c:v", string(o.videoCodec()))
-		if o.videoCodec() == VideoH264 {
-			args = append(args, "-preset", string(o.preset()))
-			if o.CRF > 0 {
-				args = append(args, "-crf", strconv.Itoa(o.CRF))
-			}
-		}
-		if !o.videoCodec().isVAAPI() {
-			args = append(args, "-pix_fmt", o.pixFmt())
-		}
-	}
+	return append(append(o.codecArgs(), o.ExtraArgs...), "-y")
+}
+func (o EncodeOptions) codecArgs() []string {
+	args := o.videoEncoding().videoArgs()
 	if o.AudioCodec == AudioCopy {
 		args = append(args, "-c:a", "copy")
 	} else {
-		args = append(args, "-c:a", orDefault(string(o.AudioCodec), string(AudioAAC)), "-ar", strconv.Itoa(o.audioRate()))
+		args = append(args, "-c:a", orDefault(string(o.AudioCodec), string(AudioAAC)), "-ar", itoa(o.audioRate()))
 	}
-	args = append(args, o.ExtraArgs...)
-	args = append(args, "-y")
 	return args
+}
+
+func (o EncodeOptions) videoEncoding() VideoEncoding {
+	v := VideoEncoding{Codec: o.videoCodec(), RateControl: "copy"}
+	if v.Codec == VideoCopy {
+		return v
+	}
+	v.VideoBitrate, v.MaxRate, v.BufSize = o.VideoBitrate, o.MaxRate, o.BufSize
+	v.PixFmt = o.pixFmt()
+	if v.Codec.isVAAPI() {
+		v.Device = prepareEncoder(v.Codec, o.VAAPIDevice).device
+		v.PixFmt = "nv12"
+	}
+	// 保留剪辑通道原有的 H.264 与 H.265 零值速度档。
+	if v.Codec == VideoH264 || v.Codec == VideoH265 {
+		if v.Codec == VideoH264 || o.Preset != "" {
+			v.Preset = o.preset()
+		}
+		if o.CRF > 0 {
+			v.CRF = o.CRF
+			v.VideoBitrate = ""
+		}
+	}
+	v.setRateControl(o.RateControl)
+	return v
+}
+func (v *VideoEncoding) setRateControl(explicit string) {
+	if explicit != "" {
+		v.RateControl = explicit
+		return
+	}
+	v.RateControl = "default"
+	if v.CRF > 0 {
+		v.RateControl = "crf"
+	} else if v.VideoBitrate != "" {
+		v.RateControl = "bitrate"
+	}
+}
+
+var ratePattern = regexp.MustCompile(`^[0-9]+(?:\.[0-9]+)?(?:[kKMG]i?)?$`)
+
+func validateRates(codec VideoCodec, maxRate, bufSize, bitrate, mode string) error {
+	if mode != "" {
+		v := VideoEncoding{Codec: codec, RateControl: mode}
+		if flag, _ := v.rcOption(); flag == "" {
+			return fmt.Errorf("%w: %s 无法显式选择码控 %q", ErrEncodingUnsupported, codec, mode)
+		}
+		if bitrate == "" {
+			return fmt.Errorf("显式码控需要 VideoBitrate")
+		}
+	}
+	if maxRate == "" && bufSize == "" {
+		return nil
+	}
+	if codec == VideoCopy {
+		return fmt.Errorf("%w: 流复制无法设置码率上限", ErrEncodingUnsupported)
+	}
+	for _, s := range []string{maxRate, bufSize} {
+		if !ratePattern.MatchString(s) || strings.Trim(s, "0.kKMGi") == "" {
+			return fmt.Errorf("MaxRate 和 BufSize 必须成对指定正数，例如 4M 和 8M")
+		}
+	}
+	return nil
+}
+func (o TranscodeOptions) validate() error {
+	if err := validateRange(o.TrimStart, o.TrimEnd); err != nil {
+		return err
+	}
+	if !finite(o.Fps) {
+		return fmt.Errorf("帧率必须为有限值")
+	}
+	return validateRates(o.VideoCodec, o.MaxRate, o.BufSize, o.VideoBitrate, o.RateControl)
+}
+
+// 仅映射有明确 FFmpeg 选项的模式。QSV 等根据码率参数自行选择，不能据此声称某种模式已验证。
+func (v VideoEncoding) rcOption() (string, string) {
+	if v.RateControl != "cbr" && v.RateControl != "vbr" {
+		return "", ""
+	}
+	switch v.Codec {
+	case VideoNVENC, VideoNVENC26:
+		return "-rc:v", v.RateControl
+	case VideoAMF, VideoAMF26:
+		if v.RateControl == "vbr" {
+			return "-rc:v", "vbr_peak"
+		}
+		return "-rc:v", "cbr"
+	case VideoVAAPI, VideoVAAPI26:
+		return "-rc_mode:v", strings.ToUpper(v.RateControl)
+	}
+	return "", ""
+}
+
+func (o EncodeOptions) validateRates() error {
+	return validateRates(o.videoCodec(), o.MaxRate, o.BufSize, o.VideoBitrate, o.RateControl)
 }

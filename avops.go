@@ -3,7 +3,6 @@ package ffutils
 import (
 	"fmt"
 	"path/filepath"
-	"regexp"
 	"strings"
 )
 
@@ -18,8 +17,7 @@ func (f *FFmpeg) Crop(input string, x, y, w, h int, output string, enc EncodeOpt
 		"-map", "0:v:0", "-map", "0:a:0?"}
 	args = append(args, enc.outputArgs()...)
 	args = append(args, output)
-	_, err := f.run(f.ffmpegBin(), args)
-	return err
+	return f.writeMedia(args, enc.config())
 }
 
 // Rotation 旋转 / 翻转方向。
@@ -56,8 +54,7 @@ func (f *FFmpeg) Rotate(input string, r Rotation, output string, enc EncodeOptio
 	args := []string{"-i", input, "-vf", vf, "-map", "0:v:0", "-map", "0:a:0?"}
 	args = append(args, enc.outputArgs()...)
 	args = append(args, output)
-	_, err := f.run(f.ffmpegBin(), args)
-	return err
+	return f.writeMedia(args, enc.config())
 }
 
 // AddWatermark 给现有视频叠加图片水印（不重编码音频）。
@@ -75,7 +72,7 @@ func (f *FFmpeg) AddWatermark(input string, wm Watermark, opacity float64, outpu
 	var graph string
 	if wm.Position == PosTile {
 		// 平铺水印的格子宽度按主画面宽度的 1/4 计算需要先探测主画面
-		info, err := f.Probe(input)
+		info, err := f.videoInput(input, enc.videoCodec())
 		if err != nil {
 			return fmt.Errorf("探测主画面失败: %w", err)
 		}
@@ -89,7 +86,7 @@ func (f *FFmpeg) AddWatermark(input string, wm Watermark, opacity float64, outpu
 		// ScalePct 按原始主画面宽换算像素，需探测一次
 		mainW := 0
 		if wm.ScalePct > 0 {
-			info, err := f.Probe(input)
+			info, err := f.videoInput(input, enc.videoCodec())
 			if err != nil {
 				return fmt.Errorf("探测主画面失败: %w", err)
 			}
@@ -105,8 +102,7 @@ func (f *FFmpeg) AddWatermark(input string, wm Watermark, opacity float64, outpu
 		"-filter_complex", graph, "-map", "[v]", "-map", "0:a:0?"}
 	args = append(args, enc.outputArgs()...)
 	args = append(args, output)
-	_, err := f.run(f.ffmpegBin(), args)
-	return err
+	return f.writeMedia(args, enc.config())
 }
 
 // PrependCover 在片头插入封面静帧：总时长增加 frames 帧（库内按探测
@@ -129,12 +125,9 @@ func (f *FFmpeg) PrependCover(input string, cover CoverOptions, frames int, outp
 	if frames <= 0 {
 		frames = 15
 	}
-	info, err := f.Probe(input)
+	info, err := f.videoInput(input, enc.videoCodec())
 	if err != nil {
 		return fmt.Errorf("探测输入失败: %w", err)
-	}
-	if !info.HasVideo {
-		return fmt.Errorf("输入没有视频流: %s", input)
 	}
 	w, h := info.Video.Width, info.Video.Height
 	fps := info.Video.FrameRate
@@ -180,8 +173,7 @@ func (f *FFmpeg) PrependCover(input string, cover CoverOptions, frames int, outp
 	args = append(args, maps...)
 	args = append(args, enc.outputArgs()...)
 	args = append(args, output)
-	_, err = f.run(f.ffmpegBin(), args)
-	return err
+	return f.writeMedia(args, enc.config())
 }
 
 // channelLayout 声道数 → ffmpeg 布局名（PrependCover 垫静音对齐用；
@@ -200,10 +192,7 @@ func channelLayout(n int) (string, error) {
 	return "", fmt.Errorf("不支持 %d 声道的静音垫底（常见为 1/2/6/8 声道）", n)
 }
 
-// seqPlaceholderRe 图片序列 pattern 里的 printf 序号占位（%d / %06d 等）。
-var seqPlaceholderRe = regexp.MustCompile(`%0*\d*d`)
-
-// seqGlobPattern 把 printf 序号占位转成 glob 通配（%06d → *），仅用于
+// 自 v1.9.0 起支持 Dir 和带方括号的字面目录。
 // FramesToVideo 的存在性检查——glob 只能证明"有文件"，printf 序号的
 // 连续性由调用方保证（ffmpeg 读取时缺号会停在缺口处，行为由调用方
 // 的分块抽取流程约束）。
@@ -230,11 +219,11 @@ func (f *FFmpeg) FramesToVideo(pattern string, fps float64, audioPath string, ou
 	if enc.VideoCodec.isVAAPI() {
 		return ErrVAAPIUnsupported
 	}
-	if fps <= 0 {
+	if fps <= 0 || !finite(fps) {
 		return fmt.Errorf("帧率必须为正: %v", fps)
 	}
-	if matches, _ := filepath.Glob(seqGlobPattern(pattern)); len(matches) == 0 {
-		return fmt.Errorf("图片序列无匹配文件: %s", pattern)
+	if err := f.checkSequence(pattern); err != nil {
+		return beforeRun(enc.videoCodec(), StageInput, err)
 	}
 	args := []string{"-framerate", fmt.Sprintf("%.6f", fps), "-i", pattern}
 	if audioPath != "" {
@@ -244,8 +233,7 @@ func (f *FFmpeg) FramesToVideo(pattern string, fps float64, audioPath string, ou
 	}
 	args = append(args, enc.outputArgs()...)
 	args = append(args, output)
-	_, err := f.run(f.ffmpegBin(), args)
-	return err
+	return f.writeMedia(args, enc.config())
 }
 
 // BurnSubtitle 烧制硬字幕（把字幕渲染进画面，无需播放器支持）。
@@ -263,8 +251,7 @@ func (f *FFmpeg) BurnSubtitle(input, subtitle string, output string, enc EncodeO
 		"-map", "0:v:0", "-map", "0:a:0?"}
 	args = append(args, enc.outputArgs()...)
 	args = append(args, output)
-	_, err := f.run(f.ffmpegBin(), args)
-	return err
+	return f.writeMedia(args, enc.config())
 }
 
 // FadeOptions 音视频淡入淡出。各字段 0 表示不做。
@@ -277,15 +264,27 @@ type FadeOptions struct {
 	AudioOut float64
 }
 
+func (o FadeOptions) validate() error {
+	for _, v := range []float64{o.VideoIn, o.VideoOut, o.AudioIn, o.AudioOut} {
+		if !finite(v) || v < 0 {
+			return fmt.Errorf("淡入淡出时长应为有限非负值")
+		}
+	}
+	return nil
+}
+
 // FadeAV 添加音视频淡入淡出（视频 fade 滤镜 + 音频 afade 滤镜）。
 func (f *FFmpeg) FadeAV(input string, opts FadeOptions, output string, enc EncodeOptions) error {
 	if enc.VideoCodec.isVAAPI() {
 		return ErrVAAPIUnsupported
 	}
+	if err := opts.validate(); err != nil {
+		return err
+	}
 	if opts.VideoIn <= 0 && opts.VideoOut <= 0 && opts.AudioIn <= 0 && opts.AudioOut <= 0 {
 		return fmt.Errorf("至少指定一项淡入/淡出时长")
 	}
-	info, err := f.Probe(input)
+	info, err := f.videoInput(input, enc.videoCodec())
 	if err != nil {
 		return err
 	}
@@ -315,8 +314,7 @@ func (f *FFmpeg) FadeAV(input string, opts FadeOptions, output string, enc Encod
 	args = append(args, "-map", "0:v:0", "-map", "0:a:0?")
 	args = append(args, enc.outputArgs()...)
 	args = append(args, output)
-	_, err = f.run(f.ffmpegBin(), args)
-	return err
+	return f.writeMedia(args, enc.config())
 }
 
 // Reverse 倒放（画面与音频同时反向）。注意：reverse 滤镜需要把整段
@@ -344,22 +342,12 @@ func (f *FFmpeg) ReverseRange(input string, start, end float64, output string, e
 	return f.ReverseOpts(input, PlayOptions{Start: start, End: end}, output, enc)
 }
 
+// 自 v1.9.0 起探测失败返回错误，支持结构化失败与取消。
 // ReverseOpts 倒放完整版：区间 + 宽度/帧率（作为视频链前置滤镜）。
 // 自 v1.7.0 起支持 VAAPI。
 // Since v1.0.0.
 func (f *FFmpeg) ReverseOpts(input string, p PlayOptions, output string, enc EncodeOptions) error {
-	return f.runPlay(input, output, p, enc, "reverse", "areverse")
-}
-
-func (f *FFmpeg) runPlay(input, output string, p PlayOptions, enc EncodeOptions, video, audio string) error {
-	prep := prepareEncoder(enc.VideoCodec, enc.VAAPIDevice)
-	if err := prep.validate(f.Dir, enc.PixFmt, enc.ExtraArgs); err != nil {
-		return err
-	}
-	info, err := f.Probe(input)
-	args := prep.playArgs(input, p, enc, video, audio, err == nil && info.HasAudio)
-	_, err = f.run(f.ffmpegBin(), append(args, output))
-	return err
+	return f.runChain(enc, output, func(plan *chainPlan) error { return f.buildPlay(plan, input, 1, p, enc, true) })
 }
 
 func (prep encoderPrep) playArgs(input string, p PlayOptions, enc EncodeOptions, video, audio string, hasAudio bool) []string {
@@ -367,7 +355,7 @@ func (prep encoderPrep) playArgs(input string, p PlayOptions, enc EncodeOptions,
 	args := append(prep.inputArgs(), seekArgs(p.Start, p.End)...)
 	args = append(args, "-i", input, "-filter_complex", filter)
 	args = append(args, maps...)
-	return append(args, enc.outputArgs()...)
+	return args
 }
 
 // playVfPrefix 尺寸/帧率前置滤镜（逗号结尾，空参数返回空串）。
@@ -399,13 +387,12 @@ func playFilters(videoExpr, audioExpr string, hasAudio bool) (string, []string) 
 // SetVolume 调整整条音轨音量（视频拷贝不重编码）。
 // factor 为倍率：0.5 减半、2 加倍；也可用 dB 表达如 "−6dB"（传字符串需另用 Transcode）。
 func (f *FFmpeg) SetVolume(input string, factor float64, output string) error {
-	if factor <= 0 {
+	if !finite(factor) || factor <= 0 {
 		return fmt.Errorf("音量倍率必须为正: %v", factor)
 	}
 	args := []string{"-i", input, "-af", fmt.Sprintf("volume=%.3f", factor),
 		"-c:v", "copy", "-y", output}
-	_, err := f.run(f.ffmpegBin(), args)
-	return err
+	return f.writeMedia(args, outputConfig{codec: VideoCopy})
 }
 
 // FromHLS 下载/读取 HLS（m3u8）并合成为单个文件。
@@ -418,8 +405,7 @@ func (f *FFmpeg) FromHLS(source, output string) error {
 		"-i", source,
 		"-c", "copy", "-y", output,
 	}
-	_, err := f.run(f.ffmpegBin(), args)
-	return err
+	return f.writeMedia(args, outputConfig{codec: VideoCopy})
 }
 
 // ToHLS 把视频切分为 HLS（m3u8 + ts 分片）输出，适合网页播放分发。
@@ -499,6 +485,9 @@ func validateWatermark(w *Watermark) error {
 	if w == nil {
 		return nil
 	}
+	if !finite(w.Opacity) {
+		return fmt.Errorf("水印透明度必须为有限值")
+	}
 	if w.ScalePct != 0 {
 		if w.ScalePct < 1 || w.ScalePct > 100 {
 			return fmt.Errorf("水印缩放比例 ScalePct=%d 超出范围（1~100）", w.ScalePct)
@@ -508,6 +497,9 @@ func validateWatermark(w *Watermark) error {
 		}
 	}
 	if m := w.Motion; m != nil && m.Kind != "" {
+		if !finite(m.TX) || !finite(m.TY) || !finite(m.Period) || !finite(m.Interval) {
+			return fmt.Errorf("水印运动参数必须为有限值")
+		}
 		if !m.Kind.valid() {
 			return fmt.Errorf("未知水印轨迹类型: %q（可选 rotate/bounce/drift，见 MotionKind 常量组）", string(m.Kind))
 		}

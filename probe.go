@@ -59,8 +59,8 @@ func (f *FFmpeg) Probe(path string) (*ProbeResult, error) {
 		"-show_entries",
 		"format=duration:stream=codec_type,codec_name,width,height,duration,bit_rate,r_frame_rate,avg_frame_rate,sample_rate,channels",
 		"-of", "json",
-		path,
-	})
+		cleanMedia(path),
+	}, runIO{stdoutOnly: true})
 	if err != nil {
 		return nil, err
 	}

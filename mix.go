@@ -41,11 +41,22 @@ func (f *FFmpeg) MixAudio(video string, tracks []MixTrack, output string, enc En
 		return fmt.Errorf("至少需要一路音频轨")
 	}
 
-	info, err := f.Probe(video)
+	info, err := f.videoInput(video, enc.videoCodec())
 	if err != nil {
 		return fmt.Errorf("探测视频失败: %w", err)
 	}
 	videoDur := info.Duration
+	if !finite(videoDur) || videoDur <= 0 {
+		return beforeRun(enc.videoCodec(), StageInput, fmt.Errorf("无法确定视频时长"))
+	}
+	for _, track := range tracks {
+		if err := validateRange(track.TrimIn, track.TrimOut); err != nil {
+			return err
+		}
+		if !finite(track.StartAt) || !finite(track.Speed) || !finite(track.Volume) {
+			return fmt.Errorf("混音参数必须为有限值")
+		}
+	}
 
 	var args []string = []string{"-i", video}
 	var filter strings.Builder
@@ -123,19 +134,19 @@ func (f *FFmpeg) MixAudio(video string, tracks []MixTrack, output string, enc En
 	filter.WriteString(strings.Join(mixInputs, ""))
 	filter.WriteString(fmt.Sprintf("amix=inputs=%d%s[outa]", len(mixInputs), f.amixNormalizeSuffix()))
 	// 统一采样率，避免不同源采样率导致的加速/降速问题
-	filter.WriteString(";[outa]aformat=sample_rates=44100[outa]")
+	filter.WriteString(";[outa]aformat=sample_rates=44100[mixed]")
 	filterStr := filter.String()
 
 	args = append(args,
 		"-filter_complex", filterStr,
-		"-map", "0:v", "-map", "[outa]",
+		"-map", "0:v", "-map", "[mixed]",
 		"-t", fmt.Sprintf("%.3f", videoDur),
 	)
 	args = append(args, enc.outputArgs()...)
 	args = append(args, output)
-	_, err = f.run(f.ffmpegBin(), args)
-	return err
+	return f.writeMedia(args, enc.config())
 }
+
 // MixBackground 背景音乐混入：保留视频原声（音量 mainVol）并与 bgm
 // （音量 bgmVol，loop=true 时循环铺满）同时播放混合；视频无原声时
 // 等价于纯配乐。输出时长以视频为准。与 ReplaceAudio 的区别：后者
@@ -144,18 +155,24 @@ func (f *FFmpeg) MixBackground(video, bgm string, mainVol, bgmVol float64, loop 
 	if enc.VideoCodec.isVAAPI() {
 		return ErrVAAPIUnsupported
 	}
+	if !finite(mainVol) || !finite(bgmVol) {
+		return fmt.Errorf("音量必须为有限值")
+	}
 	if mainVol <= 0 {
 		mainVol = 1
 	}
 	if bgmVol <= 0 {
 		bgmVol = 1
 	}
-	info, err := f.Probe(video)
+	info, err := f.videoInput(video, enc.videoCodec())
 	if err != nil {
 		return fmt.Errorf("探测视频失败: %w", err)
 	}
 
 	args := []string{"-i", video}
+	if loop && (!finite(info.Duration) || info.Duration <= 0) {
+		return beforeRun(enc.videoCodec(), StageInput, fmt.Errorf("无法确定视频时长"))
+	}
 	if loop {
 		// demuxer 层循环 + 输出侧 -t 截断，配 amix duration=first
 		args = append(args, "-stream_loop", "-1")
@@ -184,6 +201,5 @@ func (f *FFmpeg) MixBackground(video, bgm string, mainVol, bgmVol float64, loop 
 	}
 	args = append(args, enc.outputArgs()...)
 	args = append(args, output)
-	_, err = f.run(f.ffmpegBin(), args)
-	return err
+	return f.writeMedia(args, enc.config())
 }

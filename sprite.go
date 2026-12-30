@@ -26,6 +26,7 @@ type SpriteOptions struct {
 	SheetMax int
 }
 
+// 自 v1.9.0 起校验最小尺寸并用向上取整的采样间隔遵守 SheetMax。
 // GenerateSpriteSheet 按均匀间隔采样生成雪碧图，并返回布局信息供播放器换算。
 func (f *FFmpeg) GenerateSpriteSheet(path string, opts SpriteOptions) (*SpriteResult, error) {
 	frameMax := opts.FrameMax
@@ -45,10 +46,14 @@ func (f *FFmpeg) GenerateSpriteSheet(path string, opts SpriteOptions) (*SpriteRe
 		return nil, fmt.Errorf("%s 没有视频流", path)
 	}
 	v := info.Video
+	frameMax = min(frameMax, sheetMax)
+	if v.Width <= 0 || v.Height <= 0 || frameMax > int(^uint(0)>>1)/max(v.Width, v.Height) {
+		return nil, fmt.Errorf("无效雪碧图预算或源尺寸")
+	}
 
 	// 单帧宽度：在 (frameMax-50, frameMax] 内取能整除原宽的值，避免缩放畸变
 	width := frameMax
-	for i := frameMax; i > frameMax-50; i-- {
+	for i := frameMax; i > 0 && i > frameMax-50; i-- {
 		if v.Width%i == 0 {
 			width = i
 			break
@@ -60,6 +65,9 @@ func (f *FFmpeg) GenerateSpriteSheet(path string, opts SpriteOptions) (*SpriteRe
 		width = v.Width * height / v.Height
 	}
 
+	if width < 1 || height < 1 {
+		return nil, fmt.Errorf("缩放后的雪碧图单帧尺寸无效: %dx%d", width, height)
+	}
 	cols := sheetMax / width
 	if cols < 1 {
 		cols = 1
@@ -73,16 +81,16 @@ func (f *FFmpeg) GenerateSpriteSheet(path string, opts SpriteOptions) (*SpriteRe
 	if totalFrames < 1 {
 		totalFrames = 1
 	}
+	if cols > int(^uint(0)>>1)/rows {
+		return nil, fmt.Errorf("雪碧图容量溢出")
+	}
 	maxFrames := cols * rows
-	interval := totalFrames / maxFrames
-	if interval < 1 {
-		interval = 1
+	if maxFrames < 1 {
+		return nil, fmt.Errorf("雪碧图容量无效")
 	}
-	frames := totalFrames / interval
-	if frames < 1 {
-		frames = 1
-	}
-	rows = (frames + cols - 1) / cols
+	interval := 1 + (totalFrames-1)/maxFrames
+	frames := 1 + (totalFrames-1)/interval
+	rows = 1 + (frames-1)/cols
 
 	args := []string{
 		"-i", path,
@@ -90,7 +98,7 @@ func (f *FFmpeg) GenerateSpriteSheet(path string, opts SpriteOptions) (*SpriteRe
 		"-frames:v", "1", "-y",
 		opts.Output,
 	}
-	if _, err := f.run(f.ffmpegBin(), args); err != nil {
+	if err := f.writeMedia(args, outputConfig{}); err != nil {
 		return nil, err
 	}
 	return &SpriteResult{

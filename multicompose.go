@@ -3,6 +3,7 @@ package ffutils
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 )
 
@@ -18,8 +19,8 @@ import (
 type ComposeLayout string
 
 const (
-	LayoutSequential ComposeLayout = ""      // 顺序首尾拼接（Transitions 可带转场）
-	LayoutGrid       ComposeLayout = "grid"  // 网格同屏（分屏/宫格）
+	LayoutSequential ComposeLayout = ""     // 顺序首尾拼接（Transitions 可带转场）
+	LayoutGrid       ComposeLayout = "grid" // 网格同屏（分屏/宫格）
 )
 
 // ClipSpec 一路输入及其参与组合前的预处理。
@@ -59,7 +60,7 @@ type OverlayLayer struct {
 // Keep 的 Index 对应 Clips（不含叠加层）。Sequential 布局下保留的声音
 // 按段时间线先后播放（未保留的段补静音对齐）；Grid 布局下同时播放混合。
 type AudioSpec struct {
-	Keep      []AudioPick // nil=全部保留
+	Keep      []AudioPick // nil=全部保留。自 v1.9.0 起正音量与 ClipSpec.Volume 相乘。
 	BGMPath   string      // 外挂配乐，与保留音轨混合；无保留音轨时即纯配乐
 	BGMVolume float64     // 配乐音量（<=0 或 1=原样）
 	BGMLoop   bool        // 配乐短于成片时循环铺满
@@ -89,7 +90,17 @@ type MultiComposeOptions struct {
 }
 
 // MultiCompose 按参数把多路输入合成为一个视频（一次编码）。
+// 自 v1.9.0 起支持结构化失败、进度取消和普通单文件保护。
 func (f *FFmpeg) MultiCompose(opts MultiComposeOptions, output string) error {
+	return f.runChain(opts.Enc, output, func(plan *chainPlan) error { return f.buildMultiCompose(plan, opts) })
+}
+
+// PreflightMultiCompose 按正式多路合成参数试编码短样本，目标不会写入。Since v1.9.0.
+func (f *FFmpeg) PreflightMultiCompose(opts MultiComposeOptions, output string, check PreflightOptions) (PreflightResult, error) {
+	return f.processChain(opts.Enc, output, &check, func(plan *chainPlan) error { return f.buildMultiCompose(plan, opts) })
+}
+
+func (f *FFmpeg) buildMultiCompose(plan *chainPlan, opts MultiComposeOptions) error {
 	if opts.Enc.VideoCodec.isVAAPI() {
 		return ErrVAAPIUnsupported
 	}
@@ -97,36 +108,59 @@ func (f *FFmpeg) MultiCompose(opts MultiComposeOptions, output string) error {
 	if n < 1 {
 		return fmt.Errorf("至少需要一路主输入")
 	}
-	// 归一参数
-	for i := range opts.Clips {
-		c := &opts.Clips[i]
+	// 归一化仅作用于任务副本，不修改上游共享的切片。
+	opts.Clips = slices.Clone(opts.Clips)
+	opts.Overlays = slices.Clone(opts.Overlays)
+	if opts.Layout != LayoutSequential && opts.Layout != LayoutGrid {
+		return fmt.Errorf("未知合成布局 %q", opts.Layout)
+	}
+	if !finite(opts.Audio.BGMVolume) {
+		return fmt.Errorf("配乐音量必须为有限值")
+	}
+	if !finite(opts.Fps) {
+		return fmt.Errorf("无效帧率")
+	}
+	normalize := func(c *ClipSpec) error {
+		if err := validateRange(c.TrimStart, c.TrimEnd); err != nil {
+			return err
+		}
+		if !finite(c.Speed) || !finite(c.Volume) {
+			return fmt.Errorf("速度和音量必须为有限值")
+		}
+		if c.Rotate != "" {
+			if _, err := rotateExpr(c.Rotate); err != nil {
+				return err
+			}
+		}
+		if c.Crop != nil && (c.Crop.W <= 0 || c.Crop.H <= 0) {
+			return fmt.Errorf("裁剪宽高必须为正数")
+		}
+		c.TrimStart = max(0, c.TrimStart)
 		if c.Speed <= 0 || math.Abs(c.Speed-1) < 1e-9 {
 			c.Speed = 1
 		}
-		if c.Speed < 0.5 {
-			c.Speed = 0.5
-		}
-		if c.Speed > 2 {
-			c.Speed = 2
-		}
+		c.Speed = max(0.5, min(2, c.Speed))
 		if c.Volume <= 0 {
 			c.Volume = 1
+		}
+
+		return nil
+	}
+	for i := range opts.Clips {
+		if err := normalize(&opts.Clips[i]); err != nil {
+			return fmt.Errorf("片段 %d: %w", i+1, err)
 		}
 	}
 	for k := range opts.Overlays {
 		ov := &opts.Overlays[k]
-		s := &ov.Clip
-		if s.Speed <= 0 || math.Abs(s.Speed-1) < 1e-9 {
-			s.Speed = 1
+		if err := normalize(&ov.Clip); err != nil {
+			return fmt.Errorf("小窗 %d: %w", k+1, err)
 		}
-		if s.Speed < 0.5 {
-			s.Speed = 0.5
+		if !finite(ov.Opacity) {
+			return fmt.Errorf("小窗透明度必须为有限值")
 		}
-		if s.Speed > 2 {
-			s.Speed = 2
-		}
-		if s.Volume <= 0 {
-			s.Volume = 1
+		if err := validateRange(ov.From, ov.To); err != nil {
+			return err
 		}
 	}
 	if err := validateFitMode(opts.Fit); err != nil {
@@ -145,12 +179,9 @@ func (f *FFmpeg) MultiCompose(opts MultiComposeOptions, output string) error {
 	infos := make([]*ProbeResult, n)
 	maxW, maxH, fps := 0, 0, opts.Fps
 	for i := range opts.Clips {
-		info, err := f.Probe(opts.Clips[i].Path)
+		info, err := f.videoInput(opts.Clips[i].Path, opts.Enc.videoCodec())
 		if err != nil {
 			return fmt.Errorf("探测 %s 失败: %w", opts.Clips[i].Path, err)
-		}
-		if !info.HasVideo {
-			return fmt.Errorf("%s 没有视频流", opts.Clips[i].Path)
 		}
 		infos[i] = info
 		if info.Video.Width > maxW {
@@ -173,11 +204,14 @@ func (f *FFmpeg) MultiCompose(opts MultiComposeOptions, output string) error {
 		switch {
 		case cols > 0 && rows > 0:
 		case cols > 0:
-			rows = (n + cols - 1) / cols
+			rows = 1 + (n-1)/cols
 		case rows > 0:
-			cols = (n + rows - 1) / rows
+			cols = 1 + (n-1)/rows
 		default:
 			cols, rows = n, 1
+		}
+		if cols > int(^uint(0)>>1)/rows {
+			return fmt.Errorf("网格容量溢出")
 		}
 		if n > cols*rows {
 			return fmt.Errorf("输入数量 %d 超过网格容量 %d", n, cols*rows)
@@ -227,14 +261,38 @@ func (f *FFmpeg) MultiCompose(opts MultiComposeOptions, output string) error {
 		}
 		effDur[i] = d / opts.Clips[i].Speed
 	}
-	if effDur[0] <= 0 {
-		return fmt.Errorf("第一路输入的有效时长为 0（Trim 区间过小）")
+	for i, d := range effDur {
+		if d <= 0 || !finite(d) {
+			return fmt.Errorf("第 %d 路输入有效时长无效", i+1)
+		}
+		if opts.Layout == LayoutSequential && i < n-1 {
+			t := transitionAt(opts.Transitions, i)
+			if !finite(t.Duration) || t.Duration < 0 || t.Type != "" && t.Duration > min(d, effDur[i+1]) {
+				return fmt.Errorf("第 %d 个转场时长无效", i+1)
+			}
+		}
 	}
 
+	// 先按完整时间线校验转场，再限制 reverse 的缓存范围。
+	limitReverse := func(c *ClipSpec) {
+		if plan.sample > 0 && c.Reverse {
+			end := c.TrimStart + plan.sample*c.Speed
+			if c.TrimEnd <= 0 || c.TrimEnd > end {
+				c.TrimEnd = end
+			}
+			plan.unverified = append(plan.unverified, "reverse_full_buffer")
+		}
+	}
+	for i := range opts.Clips {
+		limitReverse(&opts.Clips[i])
+	}
+	for i := range opts.Overlays {
+		limitReverse(&opts.Overlays[i].Clip)
+	}
 	var inputArgs []string
 	var chains []string // filtergraph 分段，最后 join
-	var lavfiArgs []string
-	lavfiIdx := func() int { return n + len(opts.Overlays) + btoi(opts.Watermark != nil) + btoi(opts.Audio.BGMPath != "") + len(lavfiArgs)/3 }
+	hasWM := opts.Watermark != nil && opts.Watermark.Path != ""
+	generated := generatedInputs{first: n + len(opts.Overlays) + btoi(hasWM) + btoi(opts.Audio.BGMPath != "")}
 
 	// ---- 每路主输入：预处理 + 归一化 ----
 	// 归一化目标：Sequential=输出全幅；Grid=格子尺寸
@@ -268,11 +326,10 @@ func (f *FFmpeg) MultiCompose(opts MultiComposeOptions, output string) error {
 			padColor = "black"
 		}
 		for i := 0; i < cols*rows-n; i++ {
-			idx := lavfiIdx()
-			lavfiArgs = append(lavfiArgs, "-f", "lavfi", "-i",
-				fmt.Sprintf("color=%s:s=%dx%d:r=%d:d=%.3f", padColor, tw, th, int(fps), maxDur))
+			idx := generated.add(
+				fmt.Sprintf("color=%s:s=%dx%d:r=%.3f:d=%.3f", padColor, tw, th, fps, maxDur))
 			chains = append(chains, fmt.Sprintf(
-				"[%d:v]setpts=PTS-STARTPTS,fps=%d,setsar=1[g%d]", idx, int(fps), n+i))
+				"[%d:v]setpts=PTS-STARTPTS,fps=%.3f,setsar=1,settb=AVTB[g%d]", idx, fps, n+i))
 		}
 		var rowLabels []string
 		for r := 0; r < rows; r++ {
@@ -348,7 +405,7 @@ func (f *FFmpeg) MultiCompose(opts MultiComposeOptions, output string) error {
 	}
 
 	// ---- 水印 ----
-	if wm := opts.Watermark; wm != nil && wm.Path != "" {
+	if wm := opts.Watermark; hasWM {
 		idx := n + len(opts.Overlays)
 		inputArgs = append(inputArgs, "-i", wm.Path)
 		next := fmt.Sprintf("[v%d]", len(opts.Overlays)+1)
@@ -388,6 +445,12 @@ func (f *FFmpeg) MultiCompose(opts MultiComposeOptions, output string) error {
 	} else {
 		for _, p := range opts.Audio.Keep {
 			if p.Index >= 0 && p.Index < n {
+				if !finite(p.Volume) {
+					return fmt.Errorf("无效音量")
+				}
+				if !keep[p.Index] && p.Volume > 0 {
+					opts.Clips[p.Index].Volume *= p.Volume
+				}
 				keep[p.Index] = true
 			}
 		}
@@ -446,8 +509,7 @@ func (f *FFmpeg) MultiCompose(opts MultiComposeOptions, output string) error {
 			}
 			if !hasKept || !keep[i] || !infos[i].HasAudio || opts.Clips[i].Mute {
 				// 不出声的段：补同时长静音，保证时间线对齐
-				idx := lavfiIdx()
-				lavfiArgs = append(lavfiArgs, "-f", "lavfi", "-i",
+				idx := generated.add(
 					fmt.Sprintf("anullsrc=r=44100:cl=stereo:d=%.3f", vis))
 				inputs = append(inputs, fmt.Sprintf("[%d:a]", idx))
 				continue
@@ -491,7 +553,7 @@ func (f *FFmpeg) MultiCompose(opts MultiComposeOptions, output string) error {
 
 	// ---- 外挂配乐 ----
 	if bgm := opts.Audio.BGMPath; bgm != "" {
-		bgmIdx := n + len(opts.Overlays) + btoi(opts.Watermark != nil)
+		bgmIdx := n + len(opts.Overlays) + btoi(hasWM)
 		if opts.Audio.BGMLoop {
 			inputArgs = append(inputArgs, "-stream_loop", "-1")
 		}
@@ -527,7 +589,7 @@ func (f *FFmpeg) MultiCompose(opts MultiComposeOptions, output string) error {
 		}
 	}
 
-	args := append(inputArgs, lavfiArgs...)
+	args := append(inputArgs, generated.args...)
 	args = append(args, "-filter_complex", strings.Join(chains, ";"))
 	args = append(args, "-map", vLabel)
 	if audioMap != nil {
@@ -535,10 +597,10 @@ func (f *FFmpeg) MultiCompose(opts MultiComposeOptions, output string) error {
 	} else {
 		args = append(args, "-an")
 	}
-	args = append(args, opts.Enc.outputArgs()...)
-	args = append(args, output)
-	_, err := f.run(f.ffmpegBin(), args)
-	return err
+	plan.args = args
+	plan.duration = totalDur
+	plan.unverified = append(plan.unverified, "later_segments", "transition_coverage", "overlay_timing")
+	return nil
 }
 
 // clipVideoChain 单路视频的预处理+归一化链（不含输出 label）。
@@ -609,6 +671,9 @@ func overlayChain(idx int, ov *OverlayLayer) string {
 	}
 	if ov.Opacity > 0 && ov.Opacity < 1 {
 		parts = append(parts, fmt.Sprintf("format=rgba,colorchannelmixer=aa=%.2f", ov.Opacity))
+	}
+	if len(parts) == 0 {
+		parts = append(parts, "null")
 	}
 	return fmt.Sprintf("[%d:v]%s", idx, strings.Join(parts, ","))
 }

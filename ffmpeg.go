@@ -1,8 +1,11 @@
 package ffutils
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"strings"
 	"sync"
@@ -22,10 +25,11 @@ type FFmpeg struct {
 	Timeout time.Duration
 
 	// 版本探测缓存（见 version.go）：能力标志据此选择等价/降级路径
-	verOnce  sync.Once
-	verMajor int
-	verMinor int
-	verOK    bool
+	verMu          sync.Mutex
+	verBin, verDir string
+	verMajor       int
+	verMinor       int
+	verOK          bool
 
 	filterMu sync.Mutex
 	filters  *filterList
@@ -36,14 +40,9 @@ func New() *FFmpeg {
 	return &FFmpeg{FFmpegPath: "ffmpeg", FFprobePath: "ffprobe"}
 }
 
-// CheckVersion 校验工具可用（执行 -version），只探测、不删除任何文件。
+// CheckVersion 校验工具可用（执行 -version）。自 v1.9.0 起遵守 Timeout。
 func (f *FFmpeg) CheckVersion(toolPath string) error {
-	cmd := exec.Command(toolPath, "-version")
-	hideConsole(cmd)
-	if f.Dir != "" {
-		cmd.Dir = f.Dir
-	}
-	_, err := cmd.Output()
+	_, err := f.run(toolPath, []string{"-version"})
 	if err != nil {
 		return fmt.Errorf("工具 %s 不可用: %w", toolPath, err)
 	}
@@ -57,26 +56,88 @@ func (f *FFmpeg) commandContext() (context.Context, context.CancelFunc) {
 	return context.Background(), func() {}
 }
 
-// run 统一的命令执行入口：
-//   - 合并 stdout/stderr，便于失败时还原 ffmpeg 的实际报错；
-//   - Timeout 到点杀掉子进程并标注超时（避免僵尸 ffmpeg 卡死上层业务）；
-//   - 失败时只带输出末尾 15 行，完整日志对调用方通常是噪音。
-func (f *FFmpeg) run(name string, args []string) (string, error) {
+// command 统一进程创建，流式推帧也使用同样的超时与窗口策略。
+func (f *FFmpeg) command(name string, args []string) (*exec.Cmd, context.Context, context.CancelFunc) {
 	ctx, cancel := f.commandContext()
-	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	hideConsole(cmd)
-	if f.Dir != "" {
-		cmd.Dir = f.Dir
+	cmd.Dir = f.Dir
+	return cmd, ctx, cancel
+}
+
+// 保留开头的配置及末尾的诊断。长任务不能累计整段 stderr。
+type logBuffer struct{ head, tail []byte }
+
+const logLimit = 64 << 10
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	take := min(logLimit-len(b.head), n)
+	b.head = append(b.head, p[:take]...)
+	p = p[take:]
+	if len(p) >= logLimit {
+		b.tail = append(b.tail[:0], p[len(p)-logLimit:]...)
+	} else {
+		if len(b.tail)+len(p) > logLimit {
+			b.tail = append(b.tail[:0], b.tail[len(b.tail)+len(p)-logLimit:]...)
+		}
+		b.tail = append(b.tail, p...)
 	}
-	out, err := cmd.CombinedOutput()
+	return n, nil
+}
+func (b *logBuffer) String() string { return string(b.head) + string(b.tail) }
+
+type runIO struct {
+	progress   func(Progress, bool) error
+	stdoutOnly bool
+}
+
+// run 统一命令执行。结构化 stdout 与诊断分流，进度逐块消费。
+func (f *FFmpeg) run(name string, args []string, mode ...runIO) (string, error) {
+	var opt runIO
+	if len(mode) > 0 {
+		opt = mode[0]
+	}
+	cmd, ctx, cancel := f.command(name, args)
+	defer cancel()
+	var stdout bytes.Buffer
+	var logs logBuffer
+	cmd.Stderr = &logs
+	var pipe io.ReadCloser
+	var err error
+	if opt.progress != nil {
+		pipe, err = cmd.StdoutPipe()
+		if err != nil {
+			return "", err
+		}
+	} else {
+		cmd.Stdout = &stdout
+	}
+	err = cmd.Start()
+	if err == nil {
+		var scanErr error
+		if pipe != nil {
+			scanErr = readProgress(pipe, opt.progress)
+			if scanErr != nil {
+				_ = cmd.Process.Kill()
+			}
+		}
+		err = cmd.Wait()
+		if scanErr != nil && (ctx.Err() == nil || errors.Is(scanErr, errProgressCanceled)) {
+			return logs.String(), scanErr
+		}
+	}
+	log := logs.String()
 	if err != nil {
 		if ctx.Err() != nil {
-			return string(out), fmt.Errorf("%s 执行超时(%s): %w: %w", name, f.Timeout, ctx.Err(), err)
+			return log, fmt.Errorf("%s 执行超时(%s): %w: %w", name, f.Timeout, ctx.Err(), err)
 		}
-		return string(out), fmt.Errorf("%s 执行失败: %w\n%s", name, err, tailLines(string(out), 15))
+		return log, fmt.Errorf("%s 执行失败: %w\n%s", name, err, tailLines(log, 15))
 	}
-	return string(out), nil
+	if opt.stdoutOnly {
+		return stdout.String(), nil
+	}
+	return stdout.String() + log, nil
 }
 
 // tailLines 返回输出末尾 n 行，用于错误信息截断冗长的 ffmpeg 日志。

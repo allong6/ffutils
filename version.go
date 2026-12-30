@@ -13,24 +13,26 @@ import (
 var ffVersionRe = regexp.MustCompile(`ffmpeg version n?(\d+)\.(\d+)`)
 
 // Version 返回 ffmpeg 主/次版本号，首次调用时探测（ffmpeg -version
-// 首行）并缓存。探测失败返回 (0,0,false)，此时能力标志按支持处理
+// 首行）并缓存。自 v1.9.0 起按工具路径和工作目录缓存成功结果，失败可重试。探测失败返回 (0,0,false)，此时能力标志按支持处理
 // （工具不可用的错误会在真正执行命令时暴露，不做过度降级）。
 func (f *FFmpeg) Version() (major, minor int, ok bool) {
-	f.verOnce.Do(func() {
-		out, err := f.run(f.ffmpegBin(), []string{"-version"})
+	f.verMu.Lock()
+	defer f.verMu.Unlock()
+	bin := f.ffmpegBin()
+	if !f.verOK || f.verBin != bin || f.verDir != f.Dir {
+		f.verMajor, f.verMinor, f.verOK = 0, 0, false
+		out, err := f.run(bin, []string{"-version"})
 		if err != nil {
-			return
+			return 0, 0, false
 		}
-		line := out
-		if i := strings.IndexByte(out, '\n'); i > 0 {
-			line = out[:i]
-		}
+		line, _, _ := strings.Cut(out, "\n")
 		if m := ffVersionRe.FindStringSubmatch(line); m != nil {
 			f.verMajor, _ = strconv.Atoi(m[1])
 			f.verMinor, _ = strconv.Atoi(m[2])
 			f.verOK = true
+			f.verBin, f.verDir = bin, f.Dir
 		}
-	})
+	}
 	return f.verMajor, f.verMinor, f.verOK
 }
 
@@ -55,7 +57,7 @@ func (f *FFmpeg) HasAmixNormalize() bool {
 
 // setVersionForTest 注入版本号（跳过探测），用于测试旧版兼容分支。
 func (f *FFmpeg) setVersionForTest(major, minor int) {
-	f.verOnce.Do(func() {})
+	f.verBin, f.verDir = f.ffmpegBin(), f.Dir
 	f.verMajor, f.verMinor, f.verOK = major, minor, true
 }
 

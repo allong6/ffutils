@@ -13,7 +13,50 @@ ffutils 的全部功能更新、方法变更与废弃都记录在本文件，供
 
 ## Unreleased
 
-（暂无——下一次功能更新写在这里，发版时更名为版本号 + 日期。）
+### v1.9.0 计划更新
+
+本轮将可靠性修复、输出保护和 [#12](https://github.com/allong6/ffutils/issues/12) 的编码预检合并交付。
+已有方法签名保留。升级前请重点检查下列行为变化。
+
+#### 下游迁移
+
+| 旧用法或假设 | v1.9.0 推荐做法 |
+|---|---|
+| 用 `ExtraArgs` 传 `-maxrate 4M -bufsize 8M` | 改为 `MaxRate: "4M", BufSize: "8M"`。两项一起设置，不再在 `ExtraArgs` 重复指定。预检仍拒绝任意 `ExtraArgs` |
+| 用普通转码预检推断变速、滤镜或合成是否可用 | 将正式调用的参数原样交给对应的 `Preflight…` 方法，再追加 `PreflightOptions`。只在 `err == nil && result.Frames > 0` 时认为这次样本通过 |
+| 使用位置参数初始化公开结构体 | `TranscodeOptions`、`EncodeOptions`、`VideoEncoding`、`PreflightResult` 有新增字段，请改用带字段名的字面量，如 `EncodeOptions{VideoCodec: VideoH264, CRF: 21}` |
+| 失败后无条件删除目标文件 | 先用 `errors.As` 读取 `*EncodeError`。普通文件任务失败时原文件通常仍在，`OutputUntouched` 表示本次未改动目标，切勿删除原成片 |
+| 依靠 FFmpeg 自动改用其他显式像素格式 | 允许协商时将 `PixFmt` 留空。明确指定的格式被 FFmpeg 报告替换时，预检和正式编码均报 `ErrEncodingUnsupported` |
+| 倒置的正数结束时间等同于剪到片尾 | 传 `TrimEnd: 0` 或 `End: 0` 表示到结尾。正数结束时间须晚于起点，时间和帧率须为有限值 |
+
+#### 新增处理链预检与码控
+
+- 变速、倒放新增 `PreflightSpeedOpts`、`PreflightReverseOpts`。倒放仅反转选段开头的样本，无法估计整段内存开销。
+- 滤镜和合成新增 `PreflightApplyVideoFilters`、`PreflightXfadeConcat`、`PreflightComposeGridOpts`、`PreflightPictureInPicture`、`PreflightMultiCompose`。复用正式输入、滤镜和映射，在 null 输出上试编码，不创建用户目标、不调用进度回调。
+- `PreflightResult` 新增 `Verified`、`Width`、`Height`、`TestedRateControl`。尺寸无法识别时为 0，未验证范围列在 `Unverified`。样本通过不保证后续片段、转场、完整音画、封装或磁盘写入成功。
+- `EncodeOptions` 新增 `VideoBitrate`，两类编码参数都支持 `MaxRate`、`BufSize`、`RateControl`。可对 NVENC、AMF 和支持 VAAPI 的通道分别请求 `cbr` 或 `vbr`。不支持显式模式的编码器会返回错误。未要求显式模式时仍可使用原有的编码器默认策略。
+- `VideoEncoding` 报告请求的码控参数。硬编忽略的软件 `CRF`、`Preset` 列在 `Ignored`，不做跨编码器画质换算。试编码仅验证当前设备接受了这组参数，无法保证驱动内部模式、瞬时码率或同等画质。
+- `EncodeOptions.OnProgress` 可报告进度并通过回调错误取消。上述处理链与 `Transcode` 共用失败阶段、目标状态、取消与超时错误链。库不自动切换编码器或重试。推帧请使用 `FrameWriter.Abort`，不支持该回调。
+
+#### 输出保护与异常处理
+
+- 普通本地单文件任务改为在目标目录创建独立临时文件，检查进程和产物后才替换目标。目录需可写，已有成片与临时输出会同时占用空间。拒绝将目录、符号链接或同一输入文件作为普通输出。HLS 分片、序列帧、协议、管道、原始命令及额外参数引入的其他输出不享受整组替换保证。
+- `Concat`、`ToGIFWith` 使用独立的列表和调色板文件，不再覆盖或删除已有的同名文件。相对路径按 `FFmpeg.Dir` 解析。
+- `FrameWriter.Close` 会报告真实进程退出错误并保留日志，重复关闭或中止不会重复等待。推帧会话和 `CheckVersion` 现在遵守 `Timeout`。
+- `ReplaceAudio` 探测失败或无法确定视频时长时直接返回，防止循环或补静音无限运行。变速、倒放仅在明确没有音轨时进入无声路径。
+- 新增 `ErrEmptyOutput` 和 `StageEmptyOutput`。若同时有明确的设备、编码器等错误，优先报告具体原因。抽帧或编码到片尾之外不再静默成功。修复文件名、输入说明和元数据中出现 FFmpeg 错误关键词导致的错误分类。
+- 结构化标准输出、进度与诊断分开读取。保留有上限的诊断首尾内容，进度读取异常向上传递。版本探测只缓存成功结果，工具路径或工作目录改变时重新探测，`RefreshFilters` 同时使版本缓存失效。
+
+#### 合成与媒体结果修复
+
+- `MultiCompose` 归一化前复制输入和叠加层切片，消除共享配置时的数据竞争。修复原尺寸小窗无变换时产生空滤镜、空水印对象导致配乐编号偏移。
+- `XfadeConcat`、`MultiCompose` 按实际追加的输入分配编号，修复第 4 路及后续静音、黑块补位失败。宫格保留小数帧率。混音使用不重复的滤镜标签。
+- `ApplyVideoFilters` 单独设置音频淡入淡出即可生效。`MultiCompose` 中 `Audio.Keep[].Volume` 的正数倍率与 `ClipSpec.Volume` 相乘。原先两处都设置了相同倍率的调用方应仅保留一处，避免重复衰减。
+- 剪辑通道显式指定的 libx265 `CRF`、`Preset` 生效。与 libx264 一样，正 CRF 优先于目标码率。零值保留各自默认速度档。
+- 纯音频输入需要视频尺寸时返回错误。组合滤镜的水印、封面尺寸计算考虑旋转、画布和增强放大。
+- 序列抽帧校验文件名占位符并按本次实际输出计数，旧文件不会计入或自动清除。重组支持带方括号的目录。雪碧图检查缩放后的尺寸，按容量向上取整采样间隔，避免除零和突破 `SheetMax`。
+
+详见 [预检与失败处理](API.md#编码预检与失败处理) 和 [测试与兼容性](ARCHITECTURE.md#4-测试)。
 
 ## v1.8.0（2026-12-30）
 

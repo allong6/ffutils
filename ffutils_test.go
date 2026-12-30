@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -35,17 +37,28 @@ func findDir(name string) string {
 	for i := 0; i < 5; i++ {
 		p := filepath.Join(dir, name)
 		if st, err := os.Stat(p); err == nil && st.IsDir() {
+			if abs, err := filepath.Abs(p); err == nil {
+				return abs
+			}
 			return p
 		}
 		dir = filepath.Dir(dir)
+	}
+	if abs, err := filepath.Abs(name); err == nil {
+		return abs
 	}
 	return name
 }
 
 func testFF(t *testing.T) *FFmpeg {
 	t.Helper()
-	if _, err := os.Stat(binDir); err != nil {
-		t.Skipf("未找到 %s，跳过真实命令测试", binDir)
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		path := filepath.Join(binDir, exe(tool))
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			t.Skipf("未找到 %s，跳过真实命令测试", path)
+		} else if err != nil {
+			t.Fatal(err)
+		}
 	}
 	return &FFmpeg{
 		FFmpegPath:  filepath.Join(binDir, exe("ffmpeg")),
@@ -73,7 +86,11 @@ func outDir(t *testing.T) string {
 
 func clip(t *testing.T, name string) string {
 	t.Helper()
-	return filepath.Join(testDir, name)
+	path := filepath.Join(testDir, name)
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		t.Skipf("未找到测试素材 %s", path)
+	}
+	return path
 }
 
 // assertFileExists 断言文件存在且非空，返回路径。
@@ -844,7 +861,16 @@ func TestEncodingUnsupported(t *testing.T) {
 		}
 	}
 	for _, log := range []string{"", "frame=0\nprogress=end", "frame=9\nprogress=continue", "frame=foo\nprogress=end", "frame=2\nprogress=continue\nprogress=end"} {
-		if n := preflightFrames(log); n != 0 {
+		var n int64
+		if err := readProgress(strings.NewReader(log), func(p Progress, end bool) error {
+			if end {
+				n = p.Frame
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
 			t.Errorf("缺失或无效进度不应通过: %q, %d", log, n)
 		}
 	}
@@ -908,6 +934,9 @@ func TestEncodeFailureClassification(t *testing.T) {
 			t.Fatal(e.Reason)
 		}
 	}
+	if e := encodeFailure(VideoNVENC, busy+"\nNothing was written into output file", errors.New("exit status 1"), OutputUntouched, "", ""); e.Stage != StageDeviceInit || errors.Is(e, ErrEmptyOutput) {
+		t.Fatal(e)
+	}
 	if e := encodeFailure(VideoNVENC, busy, context.DeadlineExceeded, OutputUnknown, "", ""); e.Stage != StageTimeout || errors.Is(e, ErrDeviceInit) {
 		t.Fatal(e)
 	}
@@ -928,8 +957,11 @@ func TestTranscodeFailureSafety(t *testing.T) {
 		}
 		err := ff.Transcode(src, o, dst)
 		var failure *EncodeError
-		if !errors.As(err, &failure) || !errors.Is(err, ErrEncoderInit) || failure.Output == OutputUntouched {
-			t.Fatalf("首帧之前不等于未写入: %v", err)
+		if !errors.As(err, &failure) || !errors.Is(err, ErrEncoderInit) || failure.Output != OutputUntouched {
+			t.Fatalf("临时文件隔离应保护目标: %v", err)
+		}
+		if got, e := os.ReadFile(dst); e != nil || string(got) != "existing" {
+			t.Errorf("已有目标被覆盖: %v", e)
 		}
 		o.VideoCodec = VideoH264
 		err = ff.Transcode(src, o, filepath.Join(dir, "missing", "out.mp4"))
@@ -950,7 +982,7 @@ func TestTranscodeFailureSafety(t *testing.T) {
 	cancel := errors.New("用户停止")
 	err := ff.Transcode(src, TranscodeOptions{Width: 320, TrimEnd: 1, OnProgress: func(Progress) error { return cancel }}, filepath.Join(dir, "cancel.mp4"))
 	var failure *EncodeError
-	if !errors.As(err, &failure) || failure.Stage != StageCanceled || !errors.Is(err, cancel) || errors.Is(err, ErrDeviceInit) || failure.Output != OutputTouched {
+	if !errors.As(err, &failure) || failure.Stage != StageCanceled || !errors.Is(err, cancel) || errors.Is(err, ErrDeviceInit) || failure.Output != OutputUntouched {
 		t.Fatalf("取消: %v", err)
 	}
 }
@@ -2939,7 +2971,7 @@ func TestWatermarkMotionRotate(t *testing.T) {
 	wm := wmRedPNG(t, ff, 80)
 	out := filepath.Join(outDir(t), "rotate.mp4")
 	if err := ff.AddWatermark(src, Watermark{
-		Path: wm, // Position 零值 = 右下角起始
+		Path:   wm, // Position 零值 = 右下角起始
 		Motion: &Motion{Kind: MotionRotate, Interval: 2},
 	}, 1, out, EncodeOptions{}); err != nil {
 		t.Fatal(err)
@@ -3053,7 +3085,7 @@ func TestFrameWriterWatermarkOpacityMotion(t *testing.T) {
 	w, err := ff.NewFrameWriter(FrameWriterOptions{
 		Width: 320, Height: 240, Fps: 4, Output: out,
 		Watermark: &Watermark{Path: wm, Opacity: 0.6, Motion: &Motion{Kind: MotionBounce, TX: 1}},
-		Encode:   EncodeOptions{Preset: "ultrafast"},
+		Encode:    EncodeOptions{Preset: "ultrafast"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -3355,7 +3387,7 @@ func TestCoverValidation(t *testing.T) {
 // 陡该值越大（模糊让过渡平缓、锐化让边缘收紧）——增强效果的机器探针。
 func edgeSharpness(img image.Image) float64 {
 	b := img.Bounds()
-	y := b.Min.Y + b.Dy() / 2
+	y := b.Min.Y + b.Dy()/2
 	luma := func(x int) float64 {
 		r, g, bl := px(img, x, y)
 		return 0.299*float64(r) + 0.587*float64(g) + 0.114*float64(bl)
@@ -3370,7 +3402,7 @@ func edgeSharpness(img image.Image) float64 {
 }
 
 // TestApplyVideoFilters_Enhance 清晰增强：模糊源的边缘经锐化变陡
-//（边缘梯度上升）、Scale 放大分辨率翻倍且宽高比不变、Fit 与 Scale
+// （边缘梯度上升）、Scale 放大分辨率翻倍且宽高比不变、Fit 与 Scale
 // 叠加、与水印同链正常出片。
 func TestApplyVideoFilters_Enhance(t *testing.T) {
 	ff := testFF(t)
@@ -3501,7 +3533,7 @@ func flatNoiseStddev(img image.Image) float64 {
 }
 
 // overshootCount 锐化过冲（白边/黑边）探针：统计 cand 中越过 ref 局部
-//（半径 8、步长 2 采样窗口）极值 ±8/255 的像素数。unsharp 卷积无钳制
+// （半径 8、步长 2 采样窗口）极值 ±8/255 的像素数。unsharp 卷积无钳制
 // 会产生过冲环，cas 数学钳制基本没有——v1/v2 锐化件的机器鉴别器。
 func overshootCount(ref, cand image.Image) int {
 	rb, cb := ref.Bounds(), cand.Bounds()
@@ -3604,8 +3636,8 @@ func TestApplyVideoFilters_EnhanceV2(t *testing.T) {
 		"DenoiseLevel=-1": {V2: true, DenoiseLevel: -1},
 		"Upscaler=xbr":    {V2: true, Upscaler: "xbr", Scale: 2},
 		"nnedi缺Scale":     {V2: true, Upscaler: "nnedi"},
-		"nnedi缺权重":       {V2: true, Upscaler: "nnedi", Scale: 2},
-		"nnedi权重不存在":    {V2: true, Upscaler: "nnedi", Scale: 2, NnediWeights: filepath.Join(dir, "no_such.bin")},
+		"nnedi缺权重":        {V2: true, Upscaler: "nnedi", Scale: 2},
+		"nnedi权重不存在":      {V2: true, Upscaler: "nnedi", Scale: 2, NnediWeights: filepath.Join(dir, "no_such.bin")},
 	} {
 		if err := ff.ApplyVideoFilters(src, VideoFilterChain{Enhance: opts}, filepath.Join(dir, "x.mp4"), EncodeOptions{}); err == nil {
 			t.Fatalf("%s 应报错", name)
@@ -3655,7 +3687,7 @@ func TestApplyVideoFilters_EnhanceV2(t *testing.T) {
 }
 
 // TestApplyVideoFilters_EnhanceNnedi nnedi 插值档（issue #6）：倍增组合链
-//（邻近铺行 + nnedi 神经网络重建 + 转置双向）分辨率/时长断言；Scale=4
+// （邻近铺行 + nnedi 神经网络重建 + 转置双向）分辨率/时长断言；Scale=4
 // 倍增一次后 lanczos 放大到位；与 v2 修复/锐化同链叠加（修复 → 放大 →
 // 锐化收尾）。依赖 test/nnedi3_weights.bin（vapoursynth-nnedi3 官方权重，
 // 13.6MB，缺失自动跳过——权重不入库）。
@@ -3954,3 +3986,511 @@ func TestFramesToVideo(t *testing.T) {
 	}
 }
 
+// 自生成有声短样本，兼容性测试不依赖素材库。
+func contractInput(t *testing.T, f *FFmpeg) string {
+	t.Helper()
+	input := filepath.Join(t.TempDir(), "input.mp4")
+	_, err := f.run(f.ffmpegBin(), []string{"-hide_banner", "-f", "lavfi", "-i", "testsrc=size=128x72:rate=10:duration=2", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-y", input})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.Probe(input)
+	if err != nil || !info.HasAudio || !info.HasVideo {
+		t.Fatalf("测试源无效 %v %v", info, err)
+	}
+	return input
+}
+func TestMediaContracts(t *testing.T) {
+	f := testFF(t)
+	input := contractInput(t, f)
+	thumb := filepath.Join(t.TempDir(), "frame.png")
+	if err := f.ExtractFrame(input, 0, thumb); err != nil {
+		t.Fatal(err)
+	}
+	frame, err := os.ReadFile(thumb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("FrameWriterExit", func(t *testing.T) {
+		dst := filepath.Join(t.TempDir(), "video.mp4")
+		w, err := f.NewFrameWriter(FrameWriterOptions{Width: 128, Height: 72, Fps: 10, Output: dst, Encode: EncodeOptions{VideoCodec: "review_missing_encoder"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeErr := w.Write(frame)
+		if err := w.Close(); err == nil {
+			t.Fatalf("不存在的编码器，Write=%v，Close 却返回 nil", writeErr)
+		}
+	})
+	for _, tc := range []struct{ label, suffix string }{{"ConcatSibling", ".concat.txt"}, {"GIFSibling", ".palette.png"}} {
+		t.Run(tc.label, func(t *testing.T) {
+			d := t.TempDir()
+			dst := filepath.Join(d, "out.mp4")
+			if tc.label == "GIFSibling" {
+				dst = filepath.Join(d, "out.gif")
+			}
+			sibling := dst + tc.suffix
+			const content = "existing file"
+			if err := os.WriteFile(sibling, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.label == "GIFSibling" {
+				if err := f.ToGIF(input, 0, 1, 120, 5, dst); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := f.Concat([]string{filepath.Join(d, "absent.mp4"), input}, dst, EncodeOptions{VideoCodec: VideoCopy}); err == nil {
+					t.Fatal("缺失输入却拼接成功")
+				}
+			}
+			b, err := os.ReadFile(sibling)
+			if err != nil || string(b) != content {
+				t.Errorf("已有同名文件被修改或删除 %v", err)
+			}
+		})
+	}
+	t.Run("MissingProbe", func(t *testing.T) {
+		d := t.TempDir()
+		bad := &FFmpeg{FFmpegPath: f.FFmpegPath, FFprobePath: filepath.Join(d, "absent.exe"), Timeout: 3 * time.Second}
+		for _, loop := range []bool{false, true} {
+			dst := filepath.Join(d, "replace.mp4")
+			err := bad.ReplaceAudio(input, input, loop, dst, EncodeOptions{})
+			var e *EncodeError
+			if !errors.As(err, &e) || e.Output != OutputUntouched || errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("探测失败必须在启动无限输入前退出 %v", err)
+			}
+			if _, err := os.Stat(dst); !os.IsNotExist(err) {
+				t.Fatal("探测失败后启动了编码")
+			}
+		}
+		if err := bad.Speed(input, 2, filepath.Join(d, "speed.mp4"), EncodeOptions{}); err == nil {
+			t.Error("探测失败后返回成功，输入音轨可能丢失")
+		}
+	})
+	t.Run("FramesCount", func(t *testing.T) {
+		pat := filepath.Join(t.TempDir(), "seq_%03d.png")
+		for _, sample := range []struct {
+			end, rate float64
+			want      int
+		}{{2, 3, 6}, {1, 1, 1}} {
+			n, err := f.ExtractFrames(input, 0, sample.end, sample.rate, pat)
+			if err != nil || n != sample.want {
+				t.Fatalf("抽帧数量=%d 期望=%d err=%v", n, sample.want, err)
+			}
+		}
+	})
+	t.Run("FourSilent", func(t *testing.T) {
+		err := f.XfadeConcat(XfadeOptions{Clips: []string{input, input, input, input}, Audio: []AudioPick{}}, filepath.Join(t.TempDir(), "silent.mp4"), EncodeOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("InvalidRange", func(t *testing.T) {
+		dst := filepath.Join(t.TempDir(), "trim.mp4")
+		o := TranscodeOptions{TrimStart: 1, TrimEnd: 0.5}
+		if _, err := f.PreflightTranscode(input, o, dst, PreflightOptions{}); err == nil {
+			t.Error("预检应拒绝倒置区间")
+		}
+		if err := f.Transcode(input, o, dst); err == nil {
+			t.Error("正式转码应拒绝倒置区间")
+		}
+		if _, err := os.Stat(dst); !os.IsNotExist(err) {
+			t.Error("非法参数不应写出文件")
+		}
+	})
+	t.Run("NoVideo", func(t *testing.T) {
+		defer func() {
+			if p := recover(); p != nil {
+				t.Errorf("应返回错误，实际 panic %v", p)
+			}
+		}()
+		d := t.TempDir()
+		audio := filepath.Join(d, "audio.m4a")
+		if err := f.ExtractAudio(input, AudioExtractOptions{}, audio); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.AddWatermark(audio, Watermark{Path: thumb, Position: PosTile}, 1, filepath.Join(d, "wm.mp4"), EncodeOptions{}); err == nil {
+			t.Error("纯音频应返回无视频轨错误")
+		}
+	})
+	t.Run("SpriteBounds", func(t *testing.T) {
+		defer func() {
+			if p := recover(); p != nil {
+				t.Errorf("应处理极小帧尺寸，实际 panic %v", p)
+			}
+		}()
+		if _, err := f.GenerateSpriteSheet(input, SpriteOptions{FrameMax: 1, SheetMax: 160, Output: filepath.Join(t.TempDir(), "tiny.png")}); err == nil {
+			t.Fatal("极小单帧尺寸应返回错误")
+		}
+	})
+}
+
+// 非法 Fit 使两个调用在任何 FFmpeg 进程和实际写入前退出。
+func TestConcurrentComposeOptions(t *testing.T) {
+	f := New()
+	o := MultiComposeOptions{Clips: []ClipSpec{{Path: "unused"}}, Overlays: []OverlayLayer{{Clip: ClipSpec{Path: "unused"}}}, Fit: "invalid"}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); <-start; _ = f.MultiCompose(o, "") }()
+	}
+	close(start)
+	wg.Wait()
+	if o.Clips[0].Speed != 0 || o.Clips[0].Volume != 0 || o.Overlays[0].Clip.Speed != 0 || o.Overlays[0].Clip.Volume != 0 {
+		t.Error("调用改写了传入的 Clips 或 Overlays")
+	}
+}
+
+func TestChainPreflight(t *testing.T) {
+	f := testFF(t)
+	src := contractInput(t, f)
+	dir := outDir(t)
+	short := filepath.Join(dir, "short.mp4")
+	if err := f.Transcode(src, TranscodeOptions{TrimEnd: 1, Width: 96, Height: 64, Fps: 8}, short); err != nil {
+		t.Fatal(err)
+	}
+	clips := []string{src, short}
+	check := PreflightOptions{SampleSeconds: 0.6}
+	dst := filepath.Join(dir, "keep.mp4")
+	enc := EncodeOptions{CRF: 22, VideoBitrate: "100k", MaxRate: "500k", BufSize: "1M", OnProgress: func(Progress) error { t.Error("预检不应回调"); return nil }}
+	play := PlayOptions{Width: 96, End: 1.6}
+	filters := VideoFilterChain{Fit: &FitOptions{Width: 96, Height: 64}}
+	xf := XfadeOptions{Clips: clips, Transitions: []Transition{{Type: Fade, Duration: 0.4}}}
+	grid := GridOptions{Cols: 2, Rows: 1, Shortest: true}
+	pip := PiPOptions{UsePipAudio: true, Scale: 0.4}
+	multi := MultiComposeOptions{Clips: []ClipSpec{{Path: src}}, Overlays: []OverlayLayer{{Clip: ClipSpec{Path: short}}}, Enc: enc}
+	for _, tc := range []struct {
+		name          string
+		width, height int
+		preflight     func() (PreflightResult, error)
+		execute       func(string, EncodeOptions) error
+	}{
+		{"speed", 96, 54, func() (PreflightResult, error) { return f.PreflightSpeedOpts(src, 2, play, dst, enc, check) }, func(out string, e EncodeOptions) error { return f.SpeedOpts(src, 2, play, out, e) }},
+		{"reverse", 96, 54, func() (PreflightResult, error) { return f.PreflightReverseOpts(src, play, dst, enc, check) }, func(out string, e EncodeOptions) error { return f.ReverseOpts(src, play, out, e) }},
+		{"filters", 96, 64, func() (PreflightResult, error) { return f.PreflightApplyVideoFilters(src, filters, dst, enc, check) }, func(out string, e EncodeOptions) error { return f.ApplyVideoFilters(src, filters, out, e) }},
+		{"xfade", 128, 72, func() (PreflightResult, error) {
+			return f.PreflightXfadeConcat(xf, dst, enc, PreflightOptions{SampleSeconds: 2.2})
+		}, func(out string, e EncodeOptions) error { return f.XfadeConcat(xf, out, e) }},
+		{"grid", 256, 72, func() (PreflightResult, error) { return f.PreflightComposeGridOpts(clips, grid, dst, enc, check) }, func(out string, e EncodeOptions) error { return f.ComposeGridOpts(clips, grid, out, e) }},
+		{"pip", 128, 72, func() (PreflightResult, error) { return f.PreflightPictureInPicture(src, short, pip, dst, enc, check) }, func(out string, e EncodeOptions) error { return f.PictureInPicture(src, short, pip, out, e) }},
+		{"multi", 128, 72, func() (PreflightResult, error) { return f.PreflightMultiCompose(multi, dst, check) }, func(out string, e EncodeOptions) error { m := multi; m.Enc = e; return f.MultiCompose(m, out) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(dst, []byte("existing"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			r, err := tc.preflight()
+			if err != nil || r.Frames <= 0 || r.Width != tc.width || r.Height != tc.height || r.Filter == "" || r.MaxRate != "500k" || r.BufSize != "1M" || r.RateControl != "crf" || !slices.Contains(r.Ignored, "VideoBitrate") || !slices.Contains(r.Verified, "filter_graph") || !slices.Contains(r.Unverified, "output_io") {
+				t.Fatalf("预检报告 %+v, %v", r, err)
+			}
+			if b, e := os.ReadFile(dst); e != nil || string(b) != "existing" {
+				t.Fatal("预检改动目标")
+			}
+			actual := enc
+			actual.OnProgress = nil
+			out := filepath.Join(outDir(t), "result.mp4")
+			if err := tc.execute(out, actual); err != nil {
+				t.Fatal(err)
+			}
+			info, err := f.Probe(assertFileExists(t, out))
+			if err != nil || !info.HasVideo || info.Video.Width != r.Width || info.Video.Height != r.Height || info.Video.Codec != "h264" || info.Duration <= 0 {
+				t.Fatalf("正式编码与预检不一致 %+v %v", info, err)
+			}
+		})
+	}
+}
+
+func TestChainFailureSafety(t *testing.T) {
+	f := testFF(t)
+	src := contractInput(t, f)
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "keep.mp4")
+	if err := os.WriteFile(dst, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	assert := func(err error, stage EncodeStage) {
+		t.Helper()
+		var e *EncodeError
+		if !errors.As(err, &e) || e.Stage != stage || e.Output != OutputUntouched {
+			t.Fatalf("期望 %s untouched, 实际 %+v，%v", stage, e, err)
+		}
+		if b, er := os.ReadFile(dst); er != nil || string(b) != "keep" {
+			t.Fatal("已有文件受影响")
+		}
+	}
+	for _, enc := range []EncodeOptions{{ExtraArgs: []string{"-y", dst}}, {VideoCodec: VideoCopy}, {VideoCodec: VideoVAAPI}, {MaxRate: "100k"}, {MaxRate: "-1", BufSize: "1M"}} {
+		_, err := f.PreflightApplyVideoFilters(src, VideoFilterChain{}, dst, enc, PreflightOptions{})
+		assert(err, StageOptions)
+	}
+	bad := EncodeOptions{VideoCodec: "missing_encoder"}
+	_, err := f.PreflightComposeGridOpts([]string{src}, GridOptions{Cols: 1, Rows: 1}, dst, bad, PreflightOptions{})
+	assert(err, StageEncoderInit)
+	assert(f.PictureInPicture(src, src, PiPOptions{}, dst, bad), StageEncoderInit)
+	assert(f.Speed(src, 2, filepath.Join(dir, "absent", "out.mp4"), EncodeOptions{}), StageWrite)
+	assert(f.Reverse(filepath.Join(dir, "absent.mp4"), dst, EncodeOptions{}), StageInput)
+	cause := errors.New("用户取消")
+	err = f.ApplyVideoFilters(src, VideoFilterChain{}, dst, EncodeOptions{OnProgress: func(p Progress) error { return cause }})
+	assert(err, StageCanceled)
+	if !errors.Is(err, cause) {
+		t.Fatal("丢失取消原因")
+	}
+	f.Timeout = time.Nanosecond
+	_, err = f.PreflightReverseOpts(src, PlayOptions{}, dst, EncodeOptions{}, PreflightOptions{})
+	assert(err, StageTimeout)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("丢失超时原因")
+	}
+	if err = f.CheckVersion(f.ffmpegBin()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Errorf("残留临时文件 %v %v", entries, err)
+	}
+}
+
+func TestRateControl(t *testing.T) {
+	f := testFF(t)
+	dst := filepath.Join(t.TempDir(), "x.mp4")
+	opts := TranscodeOptions{Width: 320, Height: 240, Fps: 10, CRF: 22, MaxRate: "1M", BufSize: "2M", VideoBitrate: "500k"}
+	r, err := f.PreflightTranscode("", opts, dst, PreflightOptions{})
+	if err != nil || r.RateControl != "crf" || r.MaxRate != "1M" || r.BufSize != "2M" || r.Width != 320 || r.Height != 240 || !strings.Contains(f.TranscodeCommand("src.mp4", opts, dst), "-maxrate:v 1M -bufsize:v 2M") {
+		t.Fatalf("%+v %v", r, err)
+	}
+	opts.VideoCodec = VideoNVENC
+	opts.Preset = PresetMedium
+	r, err = f.PreflightTranscode("", opts, dst, PreflightOptions{})
+	if r.RateControl != "bitrate" || !slices.Contains(r.Ignored, "CRF") || !slices.Contains(r.Ignored, "Preset") || r.VideoBitrate != "500k" || !slices.Contains(r.Unverified, "driver_rate_control") {
+		t.Fatalf("%+v", r)
+	}
+	var failure *EncodeError
+	if err != nil && (!errors.As(err, &failure) || failure.Output != OutputUntouched) {
+		t.Fatal(err)
+	}
+	t.Logf("NVENC 试编码帧数 %d，错误 %v", r.Frames, err)
+	if err == nil {
+		for _, mode := range []string{"cbr", "vbr"} {
+			opts.RateControl = mode
+			if mode == "cbr" {
+				opts.MaxRate = opts.VideoBitrate
+			} else {
+				opts.MaxRate = "1M"
+			}
+			r, err = f.PreflightTranscode("", opts, dst, PreflightOptions{})
+			if err != nil {
+				if !errors.As(err, &failure) || failure.Output != OutputUntouched || r.TestedRateControl != "" {
+					t.Fatal(err)
+				}
+				t.Logf("NVENC %s 未通过 %v", mode, err)
+			} else if r.TestedRateControl != mode || r.Frames <= 0 || !strings.Contains(f.TranscodeCommand("in", opts, dst), "-rc:v "+mode) {
+				t.Fatalf("%+v", r)
+			} else {
+				t.Logf("NVENC %s 通过 %d 帧", mode, r.Frames)
+			}
+		}
+	}
+	opts.VideoCodec = VideoQSV
+	opts.RateControl = "cbr"
+	if _, err = f.PreflightTranscode("", opts, dst, PreflightOptions{}); !errors.Is(err, ErrEncodingUnsupported) {
+		t.Fatal(err)
+	}
+	if _, e := os.Stat(dst); !errors.Is(e, os.ErrNotExist) {
+		t.Fatal("预检生成了文件")
+	}
+}
+
+func TestSafeMediaPaths(t *testing.T) {
+	f := testFF(t)
+	src := contractInput(t, f)
+	d := t.TempDir()
+	f.Dir = d
+	named := "no such filter.mp4"
+	b, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(d, named), b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, opts := range []TranscodeOptions{{VideoCodec: "does_not_exist"}, {VideoCodec: "does_not_exist", OnProgress: func(Progress) error { return nil }}} {
+		if err := f.Transcode(named, opts, "other.mp4"); !errors.Is(err, ErrEncoderInit) {
+			t.Fatalf("文件名干扰诊断 %v", err)
+		}
+	}
+	if err := f.Concat([]string{named, named}, "join.mp4", EncodeOptions{VideoCodec: VideoCopy}); err != nil {
+		t.Fatal(err)
+	}
+	assertDuration(t, f, "join.mp4", 4, 0.2)
+	if err := os.Mkdir(filepath.Join(d, "[seq]"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	pattern := filepath.Join("[seq]", "frame_%04d.png")
+	if n, err := f.ExtractFrames(named, 0, 1, 2, pattern); err != nil || n != 2 {
+		t.Fatal(n, err)
+	}
+	if err := f.FramesToVideo(pattern, 2, "", "seq.mp4", EncodeOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	assertDuration(t, f, "seq.mp4", 1, 0.1)
+	for _, invalid := range []string{"bad_%s.png", "%d_%d.png", "%99d.png", "%.png", filepath.Join("100%", "one.png")} {
+		if _, err := f.ExtractFrames(named, 0, 1, 1, invalid); err == nil {
+			t.Fatal(invalid)
+		}
+		if _, err := f.ExtractFramesEveryN(named, 0, 1, 2, invalid); err == nil {
+			t.Fatal(invalid)
+		}
+	}
+	for _, tc := range []struct {
+		dst string
+		run func(string) error
+	}{
+		{"cover.png", func(dst string) error { return f.ExtractFrame(named, 4, dst) }},
+		{"empty.mp4", func(dst string) error { return f.Transcode(named, TranscodeOptions{TrimStart: 4}, dst) }},
+		{"rgb.mp4", func(dst string) error { return f.Transcode(named, TranscodeOptions{PixFmt: "rgb24"}, dst) }},
+	} {
+		path := filepath.Join(d, tc.dst)
+		if err := os.WriteFile(path, []byte("keep"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		err := tc.run(tc.dst)
+		var failure *EncodeError
+		if !errors.As(err, &failure) || failure.Output != OutputUntouched {
+			t.Fatalf("%s 未保护目标 %v", tc.dst, err)
+		}
+		if tc.dst != "rgb.mp4" && (!errors.Is(err, ErrEmptyOutput) || failure.Stage != StageEmptyOutput) {
+			t.Fatalf("缺少空结果错误: %s %v", tc.dst, err)
+		}
+		if tc.dst == "rgb.mp4" && !errors.Is(err, ErrEncodingUnsupported) {
+			t.Fatal(err)
+		}
+		if b, err := os.ReadFile(path); err != nil || string(b) != "keep" {
+			t.Fatal("目标被覆盖", err)
+		}
+	}
+	res, err := f.GenerateSpriteSheet(src, SpriteOptions{Output: "sprite.png", FrameMax: 64, SheetMax: 160})
+	if err != nil || res.FrameHeight*res.Rows > 160 || res.FrameWidth*res.Cols > 160 {
+		t.Fatal(res, err)
+	}
+}
+
+func TestSafeAudioAndGrid(t *testing.T) {
+	f := testFF(t)
+	src := contractInput(t, f)
+	dir := t.TempDir()
+	noise := filepath.Join(dir, "noise.mp4")
+	if _, err := f.run(f.ffmpegBin(), []string{"-i", src, "-f", "lavfi", "-i", "anoisesrc=d=2:a=0.2:r=44100", "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-y", noise}); err != nil {
+		t.Fatal(err)
+	}
+	measure := func(path string, err error) float64 {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		vol, err := f.DetectVolume(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return vol.MeanDb
+	}
+	out := filepath.Join(dir, "test.mp4")
+	base := measure(out, f.ApplyVideoFilters(noise, VideoFilterChain{}, out, EncodeOptions{}))
+	fade := measure(out, f.ApplyVideoFilters(noise, VideoFilterChain{Fade: &FadeOptions{AudioIn: 2}}, out, EncodeOptions{}))
+	if base-fade < 3 || base-fade > 7 {
+		t.Fatalf("音频淡入未生效 %.2f → %.2f", base, fade)
+	}
+	multi := MultiComposeOptions{Clips: []ClipSpec{{Path: noise, Volume: 0.5}}, Audio: AudioSpec{Keep: []AudioPick{{Index: 0, Volume: 1}}}}
+	full := measure(out, f.MultiCompose(multi, out))
+	multi.Audio.Keep[0].Volume = 0.1
+	quiet := measure(out, f.MultiCompose(multi, out))
+	if math.Abs(full-quiet-20) > 2 || multi.Clips[0].Volume != 0.5 {
+		t.Fatalf("音轨倍率错误 %v %v", full, quiet)
+	}
+	multi.Layout = LayoutGrid
+	multi.Cols = 5
+	multi.Rows = 1
+	multi.Audio.BGMPath = src
+	multi.Watermark = &Watermark{}
+	if err := f.MultiCompose(multi, out); err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.Probe(out)
+	if err != nil || !info.HasAudio || !info.HasVideo || info.Video.Width != 640 {
+		t.Fatal(info, err)
+	}
+}
+
+func TestSafeFrameWriterLifecycle(t *testing.T) {
+	f := testFF(t)
+	d := t.TempDir()
+	target := filepath.Join(d, "out.mp4")
+	if err := os.WriteFile(target, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	opts := FrameWriterOptions{Width: 128, Height: 72, Fps: 10, Output: target}
+	w, err := f.NewFrameWriter(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Abort()
+	w.Abort()
+	if err := w.Close(); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(target); err != nil || string(b) != "keep" {
+		t.Fatal(err)
+	}
+	f.Timeout = 200 * time.Millisecond
+	w, err = f.NewFrameWriter(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-w.done:
+	case <-time.After(5 * time.Second):
+		w.Abort()
+		t.Fatal("超时未终止")
+	}
+	for i := 0; i < 2; i++ {
+		if err := w.Close(); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestVersionCacheRetry(t *testing.T) {
+	f := testFF(t)
+	good := f.FFmpegPath
+	f.FFmpegPath = filepath.Join(t.TempDir(), "missing.exe")
+	if _, _, ok := f.Version(); ok {
+		t.Fatal("无效工具探测成功")
+	}
+	f.FFmpegPath = good
+	if _, _, ok := f.Version(); !ok {
+		t.Fatal("失败后无法重试")
+	}
+	f.Dir = filepath.Join(t.TempDir(), "missing")
+	if _, _, ok := f.Version(); ok {
+		t.Fatal("工作目录变化后仍使用旧缓存")
+	}
+	f.Dir = ""
+	if _, _, ok := f.Version(); !ok {
+		t.Fatal("未恢复探测")
+	}
+}
+
+func TestBoundedDiagnosticLog(t *testing.T) {
+	var log logBuffer
+	for _, n := range []int{1, logLimit + 8000, logLimit - 3000, 2*logLimit + 17, 1} {
+		if m, err := log.Write([]byte(strings.Repeat("x", n))); err != nil || m != n {
+			t.Fatal(m, err)
+		}
+	}
+	_, _ = log.Write([]byte("end"))
+	if len(log.String()) != 2*logLimit || !strings.HasSuffix(log.String(), "end") {
+		t.Fatal("诊断日志未按上限保留")
+	}
+	if err := readProgress(strings.NewReader(strings.Repeat("x", 100000)), func(Progress, bool) error { return nil }); err == nil {
+		t.Fatal("扫描失败被吞掉")
+	}
+}

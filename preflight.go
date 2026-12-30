@@ -3,9 +3,7 @@ package ffutils
 import (
 	"errors"
 	"fmt"
-	"math"
-	"path/filepath"
-	"strconv"
+	"regexp"
 	"strings"
 )
 
@@ -31,12 +29,18 @@ type PreflightResult struct {
 	FallbackPixFmt string
 	Ignored        []string
 	Unverified     []string
+	// Verified 仅列出样本已验证的环节。Width、Height 为日志中识别的实际编码尺寸，未知为 0。Since v1.9.0.
+	Verified []string
+	// TestedRateControl 仅在试编码实际产出视频帧后填入通过的请求模式，不保证最终码率。Since v1.9.0.
+	TestedRateControl string
+	Width, Height     int
 }
 
 // PreflightTranscode 用指定视频编码器试编码，output 仅用于推断编码器，
 // 不传给 ffmpeg。input 非空时按 TrimStart 取真实短样本，空时由 Width、
 // Height、Fps 生成测试源。每次只检查一个编码器，不回调 OnProgress。
 // 不接受 ExtraArgs 和视频流复制。预检成功不保证整片、音轨或封装可用。
+// 自 v1.9.0 起校验结构化码控并报告样本尺寸和已验证环节。
 // Since v1.8.0.
 func (f *FFmpeg) PreflightTranscode(input string, opts TranscodeOptions, output string, check PreflightOptions) (PreflightResult, error) {
 	v := opts.videoEncoding(output)
@@ -45,17 +49,9 @@ func (f *FFmpeg) PreflightTranscode(input string, opts TranscodeOptions, output 
 	if r.Synthetic {
 		r.Unverified = append(r.Unverified, "input")
 	}
-	if opts.CRF != 0 && v.CRF != opts.CRF {
-		r.Ignored = append(r.Ignored, "CRF")
-	}
-	if opts.Preset != "" && v.Preset != opts.Preset {
-		r.Ignored = append(r.Ignored, "Preset")
-	}
-	if opts.VideoBitrate != "" && v.VideoBitrate == "" {
-		r.Ignored = append(r.Ignored, "VideoBitrate")
-	}
-	if opts.VAAPIDevice != "" && v.Device == "" {
-		r.Ignored = append(r.Ignored, "VAAPIDevice")
+	r.noteIgnored(opts.CRF, opts.Preset, opts.VideoBitrate, opts.VAAPIDevice)
+	if err := opts.validate(); err != nil {
+		return r, beforeRun(v.Codec, StageOptions, err)
 	}
 	invalid := func(msg string, reason ProbeReason) (PreflightResult, error) {
 		return r, &EncodeError{Codec: v.Codec, Stage: StageOptions, Output: OutputUntouched, Reason: reason, Err: errors.New(msg)}
@@ -74,12 +70,7 @@ func (f *FFmpeg) PreflightTranscode(input string, opts TranscodeOptions, output 
 	if opts.TrimEnd > start {
 		r.SampleSeconds = min(r.SampleSeconds, opts.TrimEnd-start)
 	}
-	for _, n := range []float64{opts.TrimStart, opts.TrimEnd, opts.Fps, check.SampleSeconds} {
-		if math.IsNaN(n) || math.IsInf(n, 0) {
-			return invalid("预检时间与帧率必须为有限值", "")
-		}
-	}
-	if r.SampleSeconds < 0.001 || start+r.SampleSeconds <= start || (opts.TrimEnd > 0 && opts.TrimEnd <= start) {
+	if !finite(check.SampleSeconds) || !finite(r.SampleSeconds) || r.SampleSeconds < 0.001 || start+r.SampleSeconds <= start {
 		return invalid("试编码时间范围无效", "")
 	}
 	if r.Synthetic && (opts.Width <= 0 || opts.Height <= 0 || opts.Fps <= 0) {
@@ -89,61 +80,102 @@ func (f *FFmpeg) PreflightTranscode(input string, opts TranscodeOptions, output 
 	if err := prep.validate(f.Dir, opts.PixFmt, nil); err != nil {
 		return r, encodeFailure(v.Codec, "", err, OutputUntouched, "", "")
 	}
-	args := []string{"-hide_banner", "-nostdin", "-n", "-xerror", "-loglevel", "warning", "-nostats", "-progress", "pipe:1"}
+	var args []string
 	if r.Synthetic {
 		args = append(args, prep.inputArgs()...)
 		source := fmt.Sprintf("testsrc=size=%dx%d:rate=%.3f:duration=%.3f", opts.Width, opts.Height, opts.Fps, r.SampleSeconds)
 		args = append(args, "-f", "lavfi", "-i", source)
 	} else {
-		if !strings.Contains(input, "://") {
-			input = filepath.Clean(input)
-		}
+		input = cleanMedia(input)
 		opts.TrimEnd = start + r.SampleSeconds
 		args = append(args, opts.inputArgs(input, v)...)
 	}
 	args = append(args, v.videoArgs()...)
-	args = append(args, "-an", "-sn", "-dn", "-f", "null", "-")
-	log, err := f.run(f.ffmpegBin(), args)
-	r.Frames = preflightFrames(log)
-	// 默认格式允许 FFmpeg 协商（例如 QSV 常改用 nv12）。不要让协商警告掩盖设备错误。
-	notice := strings.ToLower(log)
-	if _, rest, ok := strings.Cut(notice, "auto-selecting format '"); ok {
-		if selected, _, found := strings.Cut(rest, "'"); found {
-			r.FallbackPixFmt = selected
+	args = append(args, "-an", "-sn", "-dn")
+	return f.sample(args, r, opts.PixFmt)
+}
+
+func (r *PreflightResult) noteIgnored(crf int, preset Preset, bitrate, device string) {
+	if crf != 0 && r.CRF != crf {
+		r.Ignored = append(r.Ignored, "CRF")
+	}
+	if preset != "" && r.Preset != preset {
+		r.Ignored = append(r.Ignored, "Preset")
+	}
+	if bitrate != "" && r.VideoBitrate == "" {
+		r.Ignored = append(r.Ignored, "VideoBitrate")
+	}
+	if device != "" && r.Device == "" {
+		r.Ignored = append(r.Ignored, "VAAPIDevice")
+	}
+	r.Unverified = append(r.Unverified, "driver_rate_control", "quality_equivalence")
+}
+
+func pixelFallback(log string) string {
+	for _, line := range strings.Split(strings.ToLower(log), "\n") {
+		if !strings.Contains(line, "incompatible pixel format") {
+			continue
+		}
+		if _, rest, ok := strings.Cut(line, "auto-selecting format '"); ok {
+			if selected, _, found := strings.Cut(rest, "'"); found {
+				return selected
+			}
+		}
+	}
+	return ""
+}
+
+var encodedSize = regexp.MustCompile(`(?m)Stream #\d+:\d+[^\n]*?Video:[^\n]*?[, ](\d+)x(\d+)\b`)
+
+func (f *FFmpeg) sample(args []string, r PreflightResult, pixFmt string) (PreflightResult, error) {
+	inputs := mediaInputs(args)
+	// 输出严格固定为 null，进度单独从 stdout 消费，避免 stderr 伪造帧数。
+	args = append([]string{"-hide_banner", "-nostdin", "-n", "-xerror"}, args...)
+	args = append(args, "-f", "null", "-")
+	var ended bool
+	log, err := f.runProgressReport(args, func(p Progress, end bool) error {
+		if end {
+			r.Frames = p.Frame
+			ended = true
+		}
+		return nil
+	})
+	r.FallbackPixFmt = pixelFallback(log)
+	if _, out, ok := strings.Cut(log, "Output #0, null"); ok {
+		if m := encodedSize.FindStringSubmatch(out); m != nil {
+			r.Width, r.Height = atoiSafe(m[1]), atoiSafe(m[2])
 		}
 	}
 	if err != nil {
-		return r, encodeFailure(v.Codec, log, err, OutputUntouched, input, "")
+		return r, encodeFailure(r.Codec, log, err, OutputUntouched, strings.Join(inputs, "\n"), "")
 	}
-	if strings.Contains(notice, "incompatible pixel format") && (opts.PixFmt != "" || r.FallbackPixFmt == "") {
-		return invalid("编码器未采用像素格式 "+v.PixFmt, ProbeUnsupported)
+	if (pixFmt != "" && r.FallbackPixFmt != "") || (r.FallbackPixFmt == "" && strings.Contains(strings.ToLower(log), "incompatible pixel format")) {
+		return r, beforeRun(r.Codec, StageOptions, fmt.Errorf("%w: 编码器未采用像素格式 %s", ErrEncodingUnsupported, r.PixFmt))
 	}
-	if r.Frames <= 0 {
-		return r, &EncodeError{Codec: v.Codec, Stage: StageUnknown, Output: OutputUntouched, Err: ErrPreflightUnverified}
+	if unusedRateOption(log) {
+		return r, beforeRun(r.Codec, StageOptions, fmt.Errorf("%w: 编码器未使用码控参数", ErrEncodingUnsupported))
+	}
+	if !ended || r.Frames <= 0 {
+		return r, &EncodeError{Codec: r.Codec, Stage: StageUnknown, Output: OutputUntouched, Err: ErrPreflightUnverified}
+	}
+	r.Verified = []string{"video_encoder", "sample_frames"}
+	if r.RateControl != "default" {
+		r.TestedRateControl = r.RateControl
+		r.Verified = append(r.Verified, "rate_parameters")
+	}
+	if !r.Synthetic {
+		r.Verified = append(r.Verified, "sample_input")
+	}
+	if r.Filter != "" {
+		r.Verified = append(r.Verified, "filter_graph")
+	}
+	if r.Device != "" {
+		r.Verified = append(r.Verified, "device_upload")
+	}
+	if r.Width > 0 && r.Height > 0 {
+		r.Verified = append(r.Verified, "dimensions")
+	} else {
+		r.Unverified = append(r.Unverified, "dimensions")
 	}
 	return r, nil
-}
-
-func preflightFrames(log string) int64 {
-	var frames int64
-	for _, line := range strings.Split(log, "\n") {
-		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
-		if !ok {
-			continue
-		}
-		switch key {
-		case "frame":
-			n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
-			if err != nil {
-				return 0
-			}
-			frames = n
-		case "progress":
-			if value == "end" && frames > 0 {
-				return frames
-			}
-			frames = 0
-		}
-	}
-	return 0
 }

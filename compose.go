@@ -42,7 +42,17 @@ type GridOptions struct {
 
 // ComposeGridOpts 带选项的宫格合成（ComposeGrid/ComposeGridAudio 的
 // 完整版；后续新选项都加在这里）。
+// 自 v1.9.0 起支持结构化失败、进度取消和普通单文件保护。
 func (f *FFmpeg) ComposeGridOpts(clips []string, o GridOptions, output string, enc EncodeOptions) error {
+	return f.runChain(enc, output, func(plan *chainPlan) error { return f.buildComposeGridOpts(plan, clips, o, enc) })
+}
+
+// PreflightComposeGridOpts 按正式宫格合成参数试编码短样本，目标不会写入。Since v1.9.0.
+func (f *FFmpeg) PreflightComposeGridOpts(clips []string, o GridOptions, output string, enc EncodeOptions, check PreflightOptions) (PreflightResult, error) {
+	return f.processChain(enc, output, &check, func(plan *chainPlan) error { return f.buildComposeGridOpts(plan, clips, o, enc) })
+}
+
+func (f *FFmpeg) buildComposeGridOpts(plan *chainPlan, clips []string, o GridOptions, enc EncodeOptions) error {
 	if enc.VideoCodec.isVAAPI() {
 		return ErrVAAPIUnsupported
 	}
@@ -53,6 +63,9 @@ func (f *FFmpeg) ComposeGridOpts(clips []string, o GridOptions, output string, e
 	}
 	if len(clips) < 1 {
 		return fmt.Errorf("至少需要一个输入")
+	}
+	if cols > int(^uint(0)>>1)/rows {
+		return fmt.Errorf("网格容量溢出")
 	}
 	if len(clips) > cols*rows {
 		return fmt.Errorf("输入数量 %d 超过网格容量 %d", len(clips), cols*rows)
@@ -66,12 +79,9 @@ func (f *FFmpeg) ComposeGridOpts(clips []string, o GridOptions, output string, e
 	cellW, cellH, fps := 0, 0, 0.0
 	outDur := 0.0
 	for i, p := range clips {
-		info, err := f.Probe(p)
+		info, err := f.videoInput(p, enc.videoCodec())
 		if err != nil {
 			return fmt.Errorf("探测 %s 失败: %w", p, err)
-		}
-		if !info.HasVideo {
-			return fmt.Errorf("%s 没有视频流", p)
 		}
 		infos[i] = info
 		if info.Video.Width > cellW {
@@ -106,7 +116,7 @@ func (f *FFmpeg) ComposeGridOpts(clips []string, o GridOptions, output string, e
 	}
 	for i := 0; i < padCount; i++ {
 		args = append(args, "-f", "lavfi", "-i",
-			fmt.Sprintf("color=black:s=%dx%d:r=%d:d=%.3f", cellW, cellH, int(fps), outDur))
+			fmt.Sprintf("color=black:s=%dx%d:r=%.3f:d=%.3f", cellW, cellH, fps, outDur))
 	}
 
 	// 滤镜链分段收集，最终 join 成 filtergraph（避免尾部分号等格式问题）。
@@ -116,8 +126,8 @@ func (f *FFmpeg) ComposeGridOpts(clips []string, o GridOptions, output string, e
 	total := cols * rows
 	for i := 0; i < total; i++ {
 		chains = append(chains, fmt.Sprintf(
-			"[%d:v]setpts=PTS-STARTPTS,fps=%d,%s,setsar=1[g%d]",
-			i, int(fps), fitFilterExpr(cellW, cellH, o.Fit, ""), i))
+			"[%d:v]setpts=PTS-STARTPTS,fps=%.3f,%s,setsar=1,settb=AVTB[g%d]",
+			i, fps, fitFilterExpr(cellW, cellH, o.Fit, ""), i))
 	}
 
 	var rowLabels []string
@@ -152,7 +162,12 @@ func (f *FFmpeg) ComposeGridOpts(clips []string, o GridOptions, output string, e
 	// 有音轨的输入）。
 	var amixInputs strings.Builder
 	keptTotal := 0
+	seen := map[int]bool{}
 	for _, a := range audio {
+		if seen[a.Index] || !finite(a.Volume) {
+			return fmt.Errorf("重复音轨或无效音量: %d", a.Index)
+		}
+		seen[a.Index] = true
 		if a.Index >= 0 && a.Index < len(clips) && infos[a.Index].HasAudio {
 			keptTotal++
 		}
@@ -189,13 +204,13 @@ func (f *FFmpeg) ComposeGridOpts(clips []string, o GridOptions, output string, e
 		args = append(args, "-map", "[a]")
 	}
 	// Shortest：以最短输入为准，超出部分截断（默认以最长为准，短画面定格）
+
+	plan.args = args
+	plan.duration = outDur
 	if o.Shortest {
-		args = append(args, "-t", fmt.Sprintf("%.3f", outDur))
+		plan.limit(outDur)
 	}
-	args = append(args, enc.outputArgs()...)
-	args = append(args, output)
-	_, err := f.run(f.ffmpegBin(), args)
-	return err
+	return nil
 }
 
 // ComposeGridAudio 同 ComposeGrid，但可保留多路声音并分别调音量
@@ -255,22 +270,32 @@ const (
 
 // PictureInPicture 画中画：主画面全屏，小画面叠加在角落（直播摄像头小窗、
 // 素材对比等场景）。输出时长以主画面为准。
+// 自 v1.9.0 起支持结构化失败、进度取消和普通单文件保护。
 func (f *FFmpeg) PictureInPicture(main, pip string, opts PiPOptions, output string, enc EncodeOptions) error {
+	return f.runChain(enc, output, func(plan *chainPlan) error { return f.buildPictureInPicture(plan, main, pip, opts, enc) })
+}
+
+// PreflightPictureInPicture 按正式画中画参数试编码短样本，目标不会写入。Since v1.9.0.
+func (f *FFmpeg) PreflightPictureInPicture(main, pip string, opts PiPOptions, output string, enc EncodeOptions, check PreflightOptions) (PreflightResult, error) {
+	return f.processChain(enc, output, &check, func(plan *chainPlan) error { return f.buildPictureInPicture(plan, main, pip, opts, enc) })
+}
+
+func (f *FFmpeg) buildPictureInPicture(plan *chainPlan, main, pip string, opts PiPOptions, enc EncodeOptions) error {
 	if enc.VideoCodec.isVAAPI() {
 		return ErrVAAPIUnsupported
 	}
-	mainInfo, err := f.Probe(main)
+	mainInfo, err := f.videoInput(main, enc.videoCodec())
 	if err != nil {
 		return fmt.Errorf("探测主画面失败: %w", err)
 	}
-	if !mainInfo.HasVideo {
-		return fmt.Errorf("%s 没有视频流", main)
-	}
-	pipInfo, err := f.Probe(pip)
+	pipInfo, err := f.videoInput(pip, enc.videoCodec())
 	if err != nil {
 		return fmt.Errorf("探测小画面失败: %w", err)
 	}
 
+	if !finite(opts.Scale) || !finite(opts.Opacity) || !finite(opts.MainVolume) || !finite(opts.PipVolume) {
+		return fmt.Errorf("画中画参数必须为有限值")
+	}
 	if opts.Scale <= 0 {
 		opts.Scale = 0.3
 	}
@@ -319,6 +344,9 @@ func (f *FFmpeg) PictureInPicture(main, pip string, opts PiPOptions, output stri
 	// 走流拷贝快路径（不加音频滤镜）；都关时成片无声。
 	wantMain := mainInfo.HasAudio && !opts.MuteMainAudio
 	wantPip := opts.UsePipAudio && pipInfo.HasAudio
+	if wantPip && !wantMain && (mainInfo.Duration <= 0 || !finite(mainInfo.Duration)) {
+		return beforeRun(enc.videoCodec(), StageInput, fmt.Errorf("无法确定主画面时长"))
+	}
 	mainVol := opts.MainVolume
 	if mainVol <= 0 {
 		mainVol = 1
@@ -370,11 +398,8 @@ func (f *FFmpeg) PictureInPicture(main, pip string, opts PiPOptions, output stri
 		args = append(args, "-map", "0:a:0?") // 主画面声音原样（音量 1 流拷贝）
 	}
 	// 以主画面时长为准
-	if mainInfo.Duration > 0 {
-		args = append(args, "-t", fmt.Sprintf("%.3f", mainInfo.Duration))
-	}
-	args = append(args, enc.outputArgs()...)
-	args = append(args, output)
-	_, err = f.run(f.ffmpegBin(), args)
-	return err
+
+	plan.args = args
+	plan.limit(mainInfo.Duration)
+	return nil
 }

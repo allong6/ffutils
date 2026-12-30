@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os/exec"
 	"strconv"
 	"strings"
 )
@@ -35,79 +34,46 @@ func (f *FFmpeg) runProgress(args []string, totalSec float64, onProgress Progres
 	if onProgress == nil {
 		return f.run(f.ffmpegBin(), args)
 	}
+	return f.runProgressReport(args, func(p Progress, _ bool) error {
+		if totalSec > 0 {
+			p.Percent = max(0, min(100, p.OutTimeSec/totalSec*100))
+		}
+		return onProgress(p)
+	})
+}
+
+func (f *FFmpeg) runProgressReport(args []string, onProgress func(Progress, bool) error) (string, error) {
 	full := append([]string{"-nostats", "-progress", "pipe:1"}, args...)
-	ctx, cancel := f.commandContext()
-	defer cancel()
-	cmd := exec.CommandContext(ctx, f.ffmpegBin(), full...)
-	if f.Dir != "" {
-		cmd.Dir = f.Dir
-	}
-	hideConsole(cmd)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return "", err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return "", err
-	}
-	if err := cmd.Start(); err != nil {
-		return "", err
-	}
+	return f.run(f.ffmpegBin(), full, runIO{progress: onProgress})
+}
 
-	// 进度行是 "key=value" 文本，以 progress=begin/continue/end 作为每块结尾
-	parseErr := make(chan error, 1)
-	go func() {
-		sc := bufio.NewScanner(stdout)
-		sc.Buffer(make([]byte, 64*1024), 64*1024)
-		var p Progress
-		var kv = map[string]string{}
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line == "" {
-				continue
-			}
-			if i := strings.IndexByte(line, '='); i > 0 {
-				kv[line[:i]] = line[i+1:]
-			}
-			// 每个进度块以 progress=xxx 结束，此时kv已凑齐一帧快照
-			if v, ok := kv["progress"]; ok {
-				if us, err := strconv.ParseFloat(kv["out_time_us"], 64); err == nil {
-					p.OutTimeSec = us / 1e6
-				}
-				p.Frame, _ = strconv.ParseInt(kv["frame"], 10, 64)
-				p.Speed = atofSafe(strings.TrimSuffix(kv["speed"], "x"))
-				if totalSec > 0 {
-					p.Percent = p.OutTimeSec / totalSec * 100
-					if p.Percent > 100 {
-						p.Percent = 100
-					}
-				}
-				if err := onProgress(p); err != nil {
-					_ = cmd.Process.Kill()
-					parseErr <- err
-					return
-				}
-				kv = map[string]string{}
-				_ = v
-			}
+func readProgress(r io.Reader, callback func(Progress, bool) error) error {
+	sc := bufio.NewScanner(r)
+	var p Progress
+	for sc.Scan() {
+		key, value, ok := strings.Cut(sc.Text(), "=")
+		if !ok {
+			continue
 		}
-		parseErr <- nil
-	}()
-
-	errOut, _ := io.ReadAll(stderr)
-	cbErr := <-parseErr
-	waitErr := cmd.Wait()
-	if cbErr != nil {
-		return string(errOut), fmt.Errorf("%w: %w", errProgressCanceled, cbErr)
-	}
-	if waitErr != nil {
-		if ctx.Err() != nil {
-			return string(errOut), fmt.Errorf("ffmpeg 执行超时(%s): %w: %w", f.Timeout, ctx.Err(), waitErr)
+		value = strings.TrimSpace(value)
+		switch key {
+		case "frame":
+			p.Frame, _ = strconv.ParseInt(value, 10, 64)
+		case "speed":
+			p.Speed = atofSafe(strings.TrimSuffix(value, "x"))
+		case "out_time_us":
+			p.OutTimeSec = atofSafe(value) / 1e6
+		case "progress":
+			if err := callback(p, value == "end"); err != nil {
+				return fmt.Errorf("%w: %w", errProgressCanceled, err)
+			}
+			p = Progress{}
 		}
-		return string(errOut), fmt.Errorf("ffmpeg 执行失败: %w\n%s", waitErr, tailLines(string(errOut), 15))
 	}
-	return string(errOut), nil
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("读取编码进度失败: %w", err)
+	}
+	return nil
 }
 
 // RunWithProgress 高级接口：用完整 ffmpeg 参数执行并获取进度。

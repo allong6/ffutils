@@ -25,8 +25,12 @@ func (f *FFmpeg) HasFilter(name string) (bool, error) {
 }
 
 // RefreshFilters 丢弃缓存并重新枚举，用于同一路径替换引擎或 PATH 改变。
+// 自 v1.9.0 起同时失效版本缓存。
 // 刷新失败后下一次 HasFilter 会重试。Since v1.7.0.
 func (f *FFmpeg) RefreshFilters() error {
+	f.verMu.Lock()
+	f.verOK = false
+	f.verMu.Unlock()
 	f.filterMu.Lock()
 	defer f.filterMu.Unlock()
 	return f.loadFilters()

@@ -47,11 +47,26 @@ type XfadeOptions struct {
 
 // XfadeConcat 将多个视频带转场地拼接为一个视频，同时把各片段的音频
 // 按视频轨对齐后拼接（视频与音频时长不一致时自动补静音）。
+// 自 v1.9.0 起支持结构化失败、进度取消和普通单文件保护。
 func (f *FFmpeg) XfadeConcat(opts XfadeOptions, output string, enc EncodeOptions) error {
+	return f.runChain(enc, output, func(plan *chainPlan) error { return f.buildXfadeConcat(plan, opts, enc) })
+}
+
+// PreflightXfadeConcat 按正式转场拼接参数试编码短样本，目标不会写入。Since v1.9.0.
+func (f *FFmpeg) PreflightXfadeConcat(opts XfadeOptions, output string, enc EncodeOptions, check PreflightOptions) (PreflightResult, error) {
+	return f.processChain(enc, output, &check, func(plan *chainPlan) error { return f.buildXfadeConcat(plan, opts, enc) })
+}
+
+func (f *FFmpeg) buildXfadeConcat(plan *chainPlan, opts XfadeOptions, enc EncodeOptions) error {
 	if enc.VideoCodec.isVAAPI() {
 		return ErrVAAPIUnsupported
 	}
 	n := len(opts.Clips)
+	for _, a := range opts.Audio {
+		if !finite(a.Volume) {
+			return fmt.Errorf("无效音量")
+		}
+	}
 	if n < 2 {
 		return fmt.Errorf("至少需要 2 个视频才能转场拼接，收到 %d 个", n)
 	}
@@ -62,12 +77,9 @@ func (f *FFmpeg) XfadeConcat(opts XfadeOptions, output string, enc EncodeOptions
 	// 先探测全部片段，一次探测结果同时用于归一化参数与 offset 计算
 	infos := make([]*ProbeResult, n)
 	for i, path := range opts.Clips {
-		info, err := f.Probe(path)
+		info, err := f.videoInput(path, enc.videoCodec())
 		if err != nil {
 			return fmt.Errorf("探测 %s 失败: %w", path, err)
-		}
-		if !info.HasVideo {
-			return fmt.Errorf("%s 没有视频流", path)
 		}
 		infos[i] = info
 	}
@@ -91,6 +103,9 @@ func (f *FFmpeg) XfadeConcat(opts XfadeOptions, output string, enc EncodeOptions
 		height &^= 1
 	}
 	fps := opts.Fps
+	if !finite(fps) {
+		return fmt.Errorf("无效帧率")
+	}
 	if fps <= 0 {
 		fps = infos[0].Video.FrameRate
 		if fps <= 0 || fps > 240 { // r_frame_rate 偶有 90000 之类的虚标值
@@ -100,11 +115,8 @@ func (f *FFmpeg) XfadeConcat(opts XfadeOptions, output string, enc EncodeOptions
 
 	var inputArgs []string
 	var videoChain, audioChain strings.Builder
-	var audioInputs []string   // 参与最终音频 concat 的 label，按顺序
-	var silentPadArgs []string // 无音轨/未选声音输入补的 anullsrc lavfi 输入
-	// 注意：lavfi 输入必须循环结束后统一追加（序号 n+len(silentPadArgs)/3 已按此
-	// 预分配）；若插在片段 -i 中间，后续片段的输入序号会后移，[i:v] 会指错流
-
+	var audioInputs []string // 参与最终音频 concat 的 label，按顺序
+	silent := generatedInputs{first: n}
 	// label 命名空间：c%d 归一化后的片段视频轨，x%d 转场/拼接的累计结果，
 	// 两套命名避免 ffmpeg 滤镜图中 label 复用冲突
 	cumulative := 0.0 // 已消费的可视时长（用于计算 xfade offset）
@@ -125,10 +137,17 @@ func (f *FFmpeg) XfadeConcat(opts XfadeOptions, output string, enc EncodeOptions
 			i, fps, fitFilterExpr(width, height, opts.Fit, ""), i))
 
 		trans := transitionAt(opts.Transitions, i)
+		if !finite(trans.Duration) || trans.Duration < 0 {
+			return fmt.Errorf("无效转场时长")
+		}
+		if i < n-1 && trans.Type != "" && trans.Duration > min(videoDur, infos[i+1].Duration) {
+			return fmt.Errorf("转场时长超过相邻片段")
+		}
 		if trans.Type != "" && trans.Duration > 0 && !f.HasXfade() {
 			// ffmpeg <4.3 无 xfade 滤镜：转场降级为硬切（音画对齐逻辑
 			// 随之按硬切计算，保持一致）
 			trans = Transition{}
+			plan.unverified = append(plan.unverified, "xfade_downgraded")
 		}
 		isLast := i == n-1
 		nextLabel := fmt.Sprintf("x%d", i+1)
@@ -163,8 +182,7 @@ func (f *FFmpeg) XfadeConcat(opts XfadeOptions, output string, enc EncodeOptions
 		if !info.HasAudio || !keepAudio {
 			// 无音轨/未选声音的输入：补一条同时长的静音轨，保证音频 concat 链完整
 			// （混合"有音/无音"拼接的常见场景，如去音片段参与拼接）
-			silentIdx := n + len(silentPadArgs)/3
-			silentPadArgs = append(silentPadArgs, "-f", "lavfi", "-i",
+			silentIdx := silent.add(
 				fmt.Sprintf("anullsrc=r=44100:cl=stereo:d=%.3f", audioTarget))
 			audioInputs = append(audioInputs, fmt.Sprintf("[%d:a]", silentIdx))
 		} else if pad := audioTarget - audioDur; pad > 0 {
@@ -207,15 +225,15 @@ func (f *FFmpeg) XfadeConcat(opts XfadeOptions, output string, enc EncodeOptions
 		strings.Join(audioInputs, "") +
 		fmt.Sprintf("concat=n=%d:v=0:a=1[a]", len(audioInputs))
 
-	args := append(append(inputArgs, silentPadArgs...),
+	args := append(append(inputArgs, silent.args...),
 		"-filter_complex", filter,
 		"-map", "["+prevLabel+"]",
 		"-map", "[a]",
 	)
-	args = append(args, enc.outputArgs()...)
-	args = append(args, output)
-	_, err := f.run(f.ffmpegBin(), args)
-	return err
+	plan.args = args
+	plan.duration = cumulative + infos[n-1].Duration
+	plan.unverified = append(plan.unverified, "later_segments", "transition_coverage")
+	return nil
 }
 
 func transitionAt(ts []Transition, i int) Transition {

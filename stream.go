@@ -1,10 +1,13 @@
 package ffutils
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
 	"strings"
+	"sync"
 )
 
 // Watermark 水印图片及其摆放方式。
@@ -112,12 +115,19 @@ type FrameWriterOptions struct {
 // （JPEG/PNG 等完整编码图，ffmpeg 按内容自动识别），写完后 Close 得到视频。
 // 典型用法见 NewFrameWriter 的示例。
 type FrameWriter struct {
-	cmd   *exec.Cmd
-	stdin io.WriteCloser
-	done  chan error
+	cmd      *exec.Cmd
+	stdin    io.WriteCloser
+	done     chan struct{}
+	err      error
+	end      sync.Once
+	closeErr error
+	once     sync.Once
+	result   error
+	out      mediaOutput
+	codec    VideoCodec
 }
 
-// NewFrameWriter 启动 ffmpeg 并返回帧写入器。
+// NewFrameWriter 启动 ffmpeg 并返回帧写入器。自 v1.9.0 起遵循 Timeout，Close 成功才提交普通文件。
 //
 //	w, err := ff.NewFrameWriter(ffutils.FrameWriterOptions{
 //	    Width: 1920, Height: 1080, Fps: 30,
@@ -174,35 +184,54 @@ func (f *FFmpeg) NewFrameWriter(opts FrameWriterOptions) (*FrameWriter, error) {
 		)
 	}
 	args = append(args, opts.Encode.outputArgs()...)
-	args = append(args, opts.Output)
-
-	cmd := exec.Command(f.ffmpegBin(), args...)
-	if f.Dir != "" {
-		cmd.Dir = f.Dir
+	if err := opts.Encode.validateRates(); err != nil {
+		return nil, beforeRun(opts.Encode.videoCodec(), StageOptions, err)
 	}
-	hideConsole(cmd)
+	if opts.Encode.OnProgress != nil {
+		return nil, beforeRun(opts.Encode.videoCodec(), StageOptions, fmt.Errorf("%w: FrameWriter 不支持进度回调", ErrEncodingUnsupported))
+	}
+	codec := opts.Encode.videoCodec()
+	out, err := f.prepareOutput(opts.Output, args)
+	if err != nil {
+		return nil, beforeRun(codec, StageWrite, err)
+	}
+	mediaInputs(args)
+	if out.temp != "" {
+		args = append([]string{"-abort_on", "empty_output"}, args...)
+	}
+	args = append(args, out.path())
+	cmd, ctx, cancel := f.command(f.ffmpegBin(), args)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, fmt.Errorf("创建输入管道失败: %w", err)
+		cancel()
+		out.cleanup()
+		return nil, beforeRun(codec, StageStart, err)
 	}
-	stderr, _ := cmd.StderrPipe()
-
-	// 子进程立即启动，帧数据通过 stdin 管道持续写入；
-	// 进程随 writer 生命周期存续，直到 Close/Abort
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("启动 ffmpeg 失败: %w", err)
-	}
-
-	w := &FrameWriter{cmd: cmd, stdin: stdin, done: make(chan error, 1)}
-	// 后台 goroutine 收集 stderr 并等待进程退出：
-	//   - ffmpeg 运行期不断向 stderr 输出进度日志，必须有人读走否则管道写满后 ffmpeg 会阻塞；
-	//   - 退出码非 0 时把日志尾部与错误一起送入 done，由 Close() 返回给调用方。
-	go func() {
-		msg, _ := io.ReadAll(stderr)
-		if err := cmd.Wait(); err != nil {
-			err = fmt.Errorf("ffmpeg 编码失败: %w\n%s", err, tailLines(string(msg), 15))
+	var log logBuffer
+	cmd.Stderr = &log
+	if err = cmd.Start(); err != nil {
+		if ctx.Err() != nil {
+			err = errors.Join(err, ctx.Err())
 		}
-		w.done <- err
+		_ = stdin.Close()
+		cancel()
+		out.cleanup()
+		return nil, beforeRun(codec, StageStart, err)
+	}
+	w := &FrameWriter{cmd: cmd, stdin: stdin, done: make(chan struct{}), out: out, codec: codec}
+	go func() {
+		defer close(w.done)
+		defer cancel()
+		waitErr := cmd.Wait()
+		if waitErr != nil {
+			if ctx.Err() != nil {
+				waitErr = errors.Join(waitErr, ctx.Err())
+			}
+			text := log.String()
+			w.err = encodeFailure(codec, text, fmt.Errorf("ffmpeg 编码失败: %w\n%s", waitErr, tailLines(text, 15)), out.state(len(opts.Encode.ExtraArgs) > 0), "", out.path())
+		} else if unusedRateOption(log.String()) || opts.Encode.PixFmt != "" && pixelFallback(log.String()) != "" {
+			w.err = beforeRun(codec, StageOptions, ErrEncodingUnsupported)
+		}
 	}()
 	return w, nil
 }
@@ -219,16 +248,32 @@ func (w *FrameWriter) Write(frame []byte) error {
 	return nil
 }
 
-// Close 关闭输入管道并等待编码完成。务必调用，否则视频尾部可能损坏。
+// Close 关闭输入管道并等待编码完成。自 v1.9.0 起返回子进程错误，重复调用共享结果。
 func (w *FrameWriter) Close() error {
-	if err := w.stdin.Close(); err != nil {
-		return err
-	}
-	return <-w.done
+	w.end.Do(func() { w.closeErr = w.stdin.Close() })
+	<-w.done
+	w.once.Do(func() {
+		defer w.out.cleanup()
+		w.result = w.err
+		if w.closeErr != nil {
+			w.result = errors.Join(w.result, w.closeErr)
+		}
+		if w.result == nil {
+			if err := w.out.commit(); err != nil {
+				w.result = beforeRun(w.codec, StageWrite, err)
+			}
+		}
+	})
+	return w.result
 }
 
-// Abort 强制终止编码（出错回滚场景），不等待正常收尾。
+// Abort 强制终止编码。自 v1.9.0 起可重复调用，不发布中间文件。
 func (w *FrameWriter) Abort() {
 	_ = w.cmd.Process.Kill()
+	w.end.Do(func() { _ = w.stdin.Close() })
 	<-w.done
+	w.once.Do(func() {
+		w.out.cleanup()
+		w.result = errors.Join(context.Canceled, w.err)
+	})
 }

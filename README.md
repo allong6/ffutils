@@ -54,10 +54,29 @@ ok, err := ff.HasFilter("nnedi") // 仅 err == nil 时 ok 才表示是否编入
 | `Transcode(input, opts, output)` | 通用转码：编码器/分辨率/帧率/裁剪，格式由扩展名决定 |
 | `PreflightTranscode(input, opts, output, check)` | 逐任务试编码指定软编或硬编，报告生效参数、忽略项和未验证范围。仅用输出扩展名，不写目标文件。见 [预检与失败处理](docs/API.md#编码预检与失败处理) |
 | `Remux(input, output)` | 仅换封装（流拷贝，秒级） |
-| `Trim(input, start, end, output)` | 截片段（流拷贝，关键帧对齐） |
+| `Trim(input, start, end, output)` | 截片段（重编码，按帧精确截取） |
 | `Speed(input, 2.0, output, enc)` | 整条变速（音画同步） |
 | `ToGIF(input, start, end, w, fps, out)` | 转 GIF（调色板两步法） |
 | `TranscodeCommand(input, opts, output)` | 命令预览（不执行进程） |
+
+### 处理链预检与输出保护（v1.9.0）
+
+| 正式操作 | 使用同一套处理参数的预检方法 |
+|---|---|
+| 变速、倒放 | `PreflightSpeedOpts`、`PreflightReverseOpts` |
+| 视频滤镜 | `PreflightApplyVideoFilters` |
+| 转场、宫格、画中画 | `PreflightXfadeConcat`、`PreflightComposeGridOpts`、`PreflightPictureInPicture` |
+| 多路合成 | `PreflightMultiCompose` |
+
+在相应正式方法的参数末尾追加 `PreflightOptions{}` 即可。预检仅试编码短样本，
+返回 `PreflightResult` 和错误。检查 `Verified`、`Unverified`、`Ignored` 及
+`TestedRateControl`，确认本次实际验证的范围。预检不写目标，不允许 `ExtraArgs` 和视频流复制。
+
+`TranscodeOptions` 和 `EncodeOptions` 均支持 `VideoBitrate`、`MaxRate`、`BufSize`
+及可选硬编 `RateControl`。例如限制码率可用 `MaxRate: "4M", BufSize: "8M"`。
+普通单文件任务在成功后才替换目标。失败时通过 `errors.As` 检查 `*EncodeError`，
+通过 `errors.Is` 判断 `ErrEmptyOutput`、`ErrEncodingUnsupported` 等错误。HLS、序列帧及
+管道等多文件或非文件输出需由调用方管理。详见 [API 与迁移说明](docs/API.md#编码预检与失败处理)。
 
 ### 剪辑/合成
 

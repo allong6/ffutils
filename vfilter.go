@@ -216,14 +216,14 @@ func nnediUpscaleExpr(weights string, sc int) []string {
 // 成片整体（水印与字幕随画面一起变暗，见 issue #2）；封面覆盖是真正的
 // 最后一步——只替换首帧，不带水印、不受淡入淡出影响（见 issue #4）。
 type VideoFilterChain struct {
-	Crop      *CropRect     // nil = 不裁剪
-	Rotate    Rotation      // "" = 不旋转
-	Fit       *FitOptions   // nil = 不适配画布（保持裁剪/旋转后的原始尺寸）
+	Crop      *CropRect       // nil = 不裁剪
+	Rotate    Rotation        // "" = 不旋转
+	Fit       *FitOptions     // nil = 不适配画布（保持裁剪/旋转后的原始尺寸）
 	Enhance   *EnhanceOptions // nil = 不增强；Since v1.4.0
-	Watermark *Watermark    // nil = 不加水印；Opacity 字段生效（0~1）
-	Subtitle  string        // 字幕文件路径（srt/ass），空 = 不加
-	Fade      *FadeOptions  // nil = 无淡入淡出（仅 VideoIn/VideoOut 参与视频，AudioIn/Out 参与音频）
-	Cover     *CoverOptions // nil = 不覆盖首帧；Since v1.3.0
+	Watermark *Watermark      // nil = 不加水印；Opacity 字段生效（0~1）
+	Subtitle  string          // 字幕文件路径（srt/ass），空 = 不加
+	Fade      *FadeOptions    // nil = 无淡入淡出（仅 VideoIn/VideoOut 参与视频，AudioIn/Out 参与音频）
+	Cover     *CoverOptions   // nil = 不覆盖首帧；Since v1.3.0
 
 	// audioFade 由内部在 Probe 后填充（afade 表达式），调用方无需设置
 	audioFade string
@@ -231,7 +231,17 @@ type VideoFilterChain struct {
 
 // ApplyVideoFilters 把 VideoFilterChain 中的全部处理一次性应用到视频。
 // 音频轨仅受 Fade 的 AudioIn/AudioOut 影响，其余保持原样。
+// 自 v1.9.0 起支持独立音频淡入淡出、结构化失败、进度取消和普通单文件保护。
 func (f *FFmpeg) ApplyVideoFilters(input string, chain VideoFilterChain, output string, enc EncodeOptions) error {
+	return f.runChain(enc, output, func(plan *chainPlan) error { return f.buildApplyVideoFilters(plan, input, chain, enc) })
+}
+
+// PreflightApplyVideoFilters 按正式视频滤镜链参数试编码短样本，目标不会写入。Since v1.9.0.
+func (f *FFmpeg) PreflightApplyVideoFilters(input string, chain VideoFilterChain, output string, enc EncodeOptions, check PreflightOptions) (PreflightResult, error) {
+	return f.processChain(enc, output, &check, func(plan *chainPlan) error { return f.buildApplyVideoFilters(plan, input, chain, enc) })
+}
+
+func (f *FFmpeg) buildApplyVideoFilters(plan *chainPlan, input string, chain VideoFilterChain, enc EncodeOptions) error {
 	if enc.VideoCodec.isVAAPI() {
 		return ErrVAAPIUnsupported
 	}
@@ -240,6 +250,11 @@ func (f *FFmpeg) ApplyVideoFilters(input string, chain VideoFilterChain, output 
 	}
 	if chain.Fit != nil && (chain.Fit.Width <= 0 || chain.Fit.Height <= 0) {
 		return fmt.Errorf("适配画布宽高必须为正数: %dx%d", chain.Fit.Width, chain.Fit.Height)
+	}
+	if chain.Fade != nil {
+		if err := chain.Fade.validate(); err != nil {
+			return err
+		}
 	}
 	if err := validateWatermark(chain.Watermark); err != nil {
 		return err
@@ -253,7 +268,7 @@ func (f *FFmpeg) ApplyVideoFilters(input string, chain VideoFilterChain, output 
 	var probed *ProbeResult
 	probeOnce := func() (*ProbeResult, error) {
 		if probed == nil {
-			info, err := f.Probe(input)
+			info, err := f.videoInput(input, enc.videoCodec())
 			if err != nil {
 				return nil, fmt.Errorf("探测主画面失败: %w", err)
 			}
@@ -292,7 +307,15 @@ func (f *FFmpeg) ApplyVideoFilters(input string, chain VideoFilterChain, output 
 	if chain.Enhance != nil {
 		// 清晰增强在适配之后、字幕/水印之前（见链序注释）；内部顺序
 		// 降噪 → 放大 → 锐化（enhanceFilterChain 单一事实源）
-		ef, err := enhanceFilterChain(chain.Enhance)
+		enh := *chain.Enhance
+		if enh.NnediWeights != "" {
+			path, err := filepath.Abs(f.localPath(enh.NnediWeights))
+			if err != nil {
+				return err
+			}
+			enh.NnediWeights = path
+		}
+		ef, err := enhanceFilterChain(&enh)
 		if err != nil {
 			return err
 		}
@@ -300,7 +323,7 @@ func (f *FFmpeg) ApplyVideoFilters(input string, chain VideoFilterChain, output 
 	}
 	// fade 表达式单独收集，恒排在链尾（作用于成片整体，见上方说明）。
 	var fadeExprs []string
-	if chain.Fade != nil && (chain.Fade.VideoIn > 0 || chain.Fade.VideoOut > 0) {
+	if chain.Fade != nil && (chain.Fade.VideoIn > 0 || chain.Fade.VideoOut > 0 || chain.Fade.AudioIn > 0 || chain.Fade.AudioOut > 0) {
 		info, err := probeOnce()
 		if err != nil {
 			return err
@@ -344,12 +367,12 @@ func (f *FFmpeg) ApplyVideoFilters(input string, chain VideoFilterChain, output 
 			}
 			if wm.Position == PosTile {
 				// 平铺格子宽度按主画面 1/4 计，需要先探测
-				info, err := probeOnce()
+				width, _, err := effectiveMainSize(&chain, probeOnce)
 				if err != nil {
 					return err
 				}
 				segs, err := watermarkTileSegments(cur, "[1:v]", next,
-					tileCellWidth(info.Video.Width), wm.Opacity, wm.TileGap)
+					tileCellWidth(width), wm.Opacity, wm.TileGap)
 				if err != nil {
 					return err
 				}
@@ -412,10 +435,11 @@ func (f *FFmpeg) ApplyVideoFilters(input string, chain VideoFilterChain, output 
 	if chain.audioFade != "" {
 		args = append(args, "-af", chain.audioFade)
 	}
-	args = append(args, enc.outputArgs()...)
-	args = append(args, output)
-	_, err := f.run(f.ffmpegBin(), args)
-	return err
+	plan.args = args
+	if probed != nil {
+		plan.duration = probed.Duration
+	}
+	return nil
 }
 
 // rotateExpr 旋转/翻转转滤镜表达式（与 Rotate 方法一致）。
@@ -443,21 +467,30 @@ func rotateExpr(r Rotation) (string, error) {
 // ScalePct（v1.2.0）与 Cover（v1.3.0）共用，调用方不感知。
 // probeOnce 为懒探测（仅无链尺寸变换时调用），错误原样上抛。
 func effectiveMainSize(chain *VideoFilterChain, probeOnce func() (*ProbeResult, error)) (w, h int, err error) {
-	switch {
-	case chain.Fit != nil:
-		return chain.Fit.Width, chain.Fit.Height, nil
-	case chain.Crop != nil:
+	if chain.Fit != nil {
+		w, h = chain.Fit.Width, chain.Fit.Height
+	} else {
+		if chain.Crop != nil {
+			w, h = chain.Crop.W, chain.Crop.H
+		} else {
+			info, err := probeOnce()
+			if err != nil {
+				return 0, 0, err
+			}
+			if info.Video == nil {
+				return 0, 0, fmt.Errorf("缺少视频流")
+			}
+			w, h = info.Video.Width, info.Video.Height
+		}
 		if chain.Rotate == Rot90CW || chain.Rotate == Rot90CCW {
-			return chain.Crop.H, chain.Crop.W, nil
+			w, h = h, w
 		}
-		return chain.Crop.W, chain.Crop.H, nil
-	default:
-		info, err := probeOnce()
-		if err != nil {
-			return 0, 0, err
-		}
-		return info.Video.Width, info.Video.Height, nil
 	}
+	if chain.Enhance != nil && chain.Enhance.Scale > 1 {
+		w *= chain.Enhance.Scale
+		h *= chain.Enhance.Scale
+	}
+	return w, h, nil
 }
 
 // afadeExpr 音频淡入淡出表达式。
