@@ -13,6 +13,12 @@ ffutils 的全部功能更新、方法变更与废弃都记录在本文件，供
 
 ## Unreleased
 
+（暂无——下一次功能更新写在这里，发版时更名为版本号 + 日期。）
+
+## v1.7.0（2026-12-30）
+
+### 新增
+
 - **滤镜查询（#8）**：新增 `HasFilter(name) (bool, error)` 与 `RefreshFilters() error`。
   裁剪引擎请用 `HasFilter("xfade")` 或 `HasFilter("nnedi")`，仅 false, nil 表示缺编。
   同路径替换后主动刷新。原有 `HasXfade` 版本判断和转场降级行为不变。
@@ -21,6 +27,9 @@ ffutils 的全部功能更新、方法变更与废弃都记录在本文件，供
   旧接口候选不变，空列表仅表示没有通过项。需要区分异常与不可用时请读取新接口的
   `report.Results`，即使全局 error 非空。
 - **HEVC 候选（#9）**：新增 `VideoQSV26`、`VideoAMF26`，详细探测和 Windows 裁剪构建白名单同步补齐。
+
+### 修复与迁移
+
 - **VAAPI 转码与预览（#10）**：`TranscodeOptions` 和 `EncodeOptions` 新增 `VAAPIDevice`。
   `Transcode`、命令预览、Speed 和 Reverse 系列共用设备初始化与软件滤镜后的 NV12 上传，
   不再强制 yuv420p。默认节点为 `/dev/dri/renderD128`。

@@ -51,8 +51,13 @@ MSYSTEM=MINGW64 /f/msys64/usr/bin/bash.exe -lc '/f/workspace/ffutils/tools/build
 
 ## 验证记录
 
-- v1.7.0 白名单补入 `hevc_qsv`、`hevc_amf`，供详细硬编探测使用。已分发的旧引擎
-  可能报告缺编。根目录 manifest 仍代表上次全量验证的构建，更新需完成上述验证流程。
+- **2026-12-30（v1.7.0，#9）**：白名单补入 `hevc_qsv`、`hevc_amf`，旧引擎可能报告缺编。
+  在独立工作目录使用脚本中的配置构建 8.1.2（ffmpeg SHA-256 前缀 `33c25b16`），
+  确认两个编码器已编入。NVENC 两种格式试编码通过，QSV 和 AMF 未通过本机试编码。
+  FFlow 隔离副本的 test-all 通过（不含独立服务端）。视频和页面矩阵脚本需适配 CLI
+  的“成功”计数和批量输出文件名，黑边检查用完整引擎读回 rawvideo。
+  三组矩阵共 144 项，139 项通过。剩余 5 项用 10 秒 GIF 样本、有声素材、支持的
+  水印位置补测通过。原脚本尚未全绿，保留上一版 manifest 基线。
 
 - **2026-09-23(正式资产化复验)**:本目录脚本在全新 work/ 目录完整重建
   (manifest 快照即此构建,ffmpeg sha256 前缀 762a148c),test-all 全绿 +
