@@ -35,6 +35,16 @@ NVENC、QSV、Windows AMF、Linux VAAPI 均试两种格式，含 `VideoQSV26`、
 
 ## 转码与格式
 
+自 v1.7.0 起，`Transcode`、`TranscodeCommand`、Speed 和 Reverse 系列支持
+`VideoVAAPI` / `VideoVAAPI26`。在 `TranscodeOptions` 或 `EncodeOptions` 设置
+`VAAPIDevice`（默认 `/dev/dri/renderD128`），可直接复用详细报告中对应编码器的成功节点。
+预览不检查设备，实际运行前会检查节点。节点打开失败可用 `errors.Is(err, ffutils.ErrVAAPIDevice)`
+判断，并用 `os.ErrNotExist`、`os.ErrPermission` 细分。
+
+软件滤镜之后自动执行 `format=nv12,hwupload`。VAAPI 下 `EncodeOptions.PixFmt` 留空或设为
+`nv12`。其他视频重编码操作、冲突像素格式及通过 ExtraArgs 重复指定设备或视频滤镜时
+返回 `ErrVAAPIUnsupported`。仅替换音轨的 ReplaceAudio 仍直接复制视频。
+
 | API | 说明 |
 |---|---|
 | `Transcode(input, opts, output)` | 通用转码（`TranscodeOptions`：编码器/分辨率/帧率/裁剪…，格式由扩展名决定） |

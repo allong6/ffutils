@@ -232,6 +232,9 @@ type VideoFilterChain struct {
 // ApplyVideoFilters 把 VideoFilterChain 中的全部处理一次性应用到视频。
 // 音频轨仅受 Fade 的 AudioIn/AudioOut 影响，其余保持原样。
 func (f *FFmpeg) ApplyVideoFilters(input string, chain VideoFilterChain, output string, enc EncodeOptions) error {
+	if enc.VideoCodec.isVAAPI() {
+		return ErrVAAPIUnsupported
+	}
 	if chain.Crop != nil && (chain.Crop.W <= 0 || chain.Crop.H <= 0) {
 		return fmt.Errorf("裁剪宽高必须为正数: %dx%d", chain.Crop.W, chain.Crop.H)
 	}

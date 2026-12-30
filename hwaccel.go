@@ -5,12 +5,6 @@ import (
 	"runtime"
 )
 
-// vaapiRenderNode Linux VAAPI 默认渲染设备节点。
-const vaapiRenderNode = "/dev/dri/renderD128"
-
-// vaapiUploadFilter VAAPI 试编码的输出侧硬件帧上传滤镜链。
-const vaapiUploadFilter = "format=nv12,hwupload"
-
 type hwCandidate struct {
 	codec  VideoCodec
 	label  string
@@ -84,13 +78,12 @@ func (f *FFmpeg) DetectHardwareEncoders() []HardwareEncoder {
 }
 
 func trialArgs(codec VideoCodec, device string) []string {
+	prep := prepareEncoder(codec, device)
 	args := []string{"-hide_banner", "-loglevel", "error"}
-	if device != "" {
-		args = append(args, "-vaapi_device", device)
-	}
+	args = append(args, prep.inputArgs()...)
 	args = append(args, "-f", "lavfi", "-i", "testsrc=duration=0.3:size=320x240:rate=10")
-	if device != "" {
-		args = append(args, "-vf", vaapiUploadFilter)
+	if filter := prep.finishFilter(""); filter != "" {
+		args = append(args, "-vf", filter)
 	}
 	return append(args, "-c:v", string(codec), "-f", "null", "-")
 }

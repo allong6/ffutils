@@ -11,6 +11,9 @@ import (
 // 默认流式拷贝不重编码；需要重编码时传入 enc（如 VideoCodec 留空即默认 libx264）。
 // copy 模式：enc.VideoCodec == "copy"。
 func (f *FFmpeg) Concat(paths []string, output string, enc EncodeOptions) error {
+	if enc.VideoCodec.isVAAPI() {
+		return ErrVAAPIUnsupported
+	}
 	if len(paths) < 2 {
 		return fmt.Errorf("至少需要 2 个文件才能拼接，收到 %d 个", len(paths))
 	}

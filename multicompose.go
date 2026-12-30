@@ -90,6 +90,9 @@ type MultiComposeOptions struct {
 
 // MultiCompose 按参数把多路输入合成为一个视频（一次编码）。
 func (f *FFmpeg) MultiCompose(opts MultiComposeOptions, output string) error {
+	if opts.Enc.VideoCodec.isVAAPI() {
+		return ErrVAAPIUnsupported
+	}
 	n := len(opts.Clips)
 	if n < 1 {
 		return fmt.Errorf("至少需要一路主输入")

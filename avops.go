@@ -10,6 +10,9 @@ import (
 // Crop 画面裁剪：从 (x,y) 起取 w×h 区域（像素，原点在左上角）。
 // 音频流拷贝不重编码。
 func (f *FFmpeg) Crop(input string, x, y, w, h int, output string, enc EncodeOptions) error {
+	if enc.VideoCodec.isVAAPI() {
+		return ErrVAAPIUnsupported
+	}
 	args := []string{"-i", input,
 		"-vf", fmt.Sprintf("crop=%d:%d:%d:%d", w, h, x, y),
 		"-map", "0:v:0", "-map", "0:a:0?"}
@@ -32,6 +35,9 @@ const (
 
 // Rotate 旋转或翻转画面（音频拷贝）。宽高会随旋转自动互换。
 func (f *FFmpeg) Rotate(input string, r Rotation, output string, enc EncodeOptions) error {
+	if enc.VideoCodec.isVAAPI() {
+		return ErrVAAPIUnsupported
+	}
 	var vf string
 	switch r {
 	case Rot90CW:
@@ -57,6 +63,9 @@ func (f *FFmpeg) Rotate(input string, r Rotation, output string, enc EncodeOptio
 // AddWatermark 给现有视频叠加图片水印（不重编码音频）。
 // 透明度 0~1，1 为不透明。Watermark.ScalePct/Motion 见字段说明（v1.2.0）。
 func (f *FFmpeg) AddWatermark(input string, wm Watermark, opacity float64, output string, enc EncodeOptions) error {
+	if enc.VideoCodec.isVAAPI() {
+		return ErrVAAPIUnsupported
+	}
 	if wm.Path == "" {
 		return fmt.Errorf("水印图片路径不能为空")
 	}
@@ -111,6 +120,9 @@ func (f *FFmpeg) AddWatermark(input string, wm Watermark, opacity float64, outpu
 // 一段时间"用本方法，需要"只换首帧"用组合链的 Cover。
 // Since v1.3.0.
 func (f *FFmpeg) PrependCover(input string, cover CoverOptions, frames int, output string, enc EncodeOptions) error {
+	if enc.VideoCodec.isVAAPI() {
+		return ErrVAAPIUnsupported
+	}
 	if err := cover.validate(); err != nil {
 		return err
 	}
@@ -215,6 +227,9 @@ func seqGlobPattern(p string) string {
 // pattern 无匹配文件报错（不静默出空片）。
 // Since v1.4.0.
 func (f *FFmpeg) FramesToVideo(pattern string, fps float64, audioPath string, output string, enc EncodeOptions) error {
+	if enc.VideoCodec.isVAAPI() {
+		return ErrVAAPIUnsupported
+	}
 	if fps <= 0 {
 		return fmt.Errorf("帧率必须为正: %v", fps)
 	}
@@ -236,6 +251,9 @@ func (f *FFmpeg) FramesToVideo(pattern string, fps float64, audioPath string, ou
 // BurnSubtitle 烧制硬字幕（把字幕渲染进画面，无需播放器支持）。
 // 支持 srt/ass 等 ffmpeg 可识别的字幕格式；字体/样式由字幕文件自身决定。
 func (f *FFmpeg) BurnSubtitle(input, subtitle string, output string, enc EncodeOptions) error {
+	if enc.VideoCodec.isVAAPI() {
+		return ErrVAAPIUnsupported
+	}
 	// subtitles 滤镜参数里的路径需要转义：Windows 盘符冒号和反斜杠
 	sub := strings.ReplaceAll(filepath.ToSlash(subtitle), "\\", "/")
 	sub = strings.ReplaceAll(sub, ":", "\\:")
@@ -261,6 +279,9 @@ type FadeOptions struct {
 
 // FadeAV 添加音视频淡入淡出（视频 fade 滤镜 + 音频 afade 滤镜）。
 func (f *FFmpeg) FadeAV(input string, opts FadeOptions, output string, enc EncodeOptions) error {
+	if enc.VideoCodec.isVAAPI() {
+		return ErrVAAPIUnsupported
+	}
 	if opts.VideoIn <= 0 && opts.VideoOut <= 0 && opts.AudioIn <= 0 && opts.AudioOut <= 0 {
 		return fmt.Errorf("至少指定一项淡入/淡出时长")
 	}
@@ -324,16 +345,29 @@ func (f *FFmpeg) ReverseRange(input string, start, end float64, output string, e
 }
 
 // ReverseOpts 倒放完整版：区间 + 宽度/帧率（作为视频链前置滤镜）。
+// 自 v1.7.0 起支持 VAAPI。
 // Since v1.0.0.
 func (f *FFmpeg) ReverseOpts(input string, p PlayOptions, output string, enc EncodeOptions) error {
-	filter, maps := playFilters(input, playVfPrefix(p)+"reverse", "areverse", f)
-	args := seekArgs(p.Start, p.End)
+	return f.runPlay(input, output, p, enc, "reverse", "areverse")
+}
+
+func (f *FFmpeg) runPlay(input, output string, p PlayOptions, enc EncodeOptions, video, audio string) error {
+	prep := prepareEncoder(enc.VideoCodec, enc.VAAPIDevice)
+	if err := prep.validate(f.Dir, enc.PixFmt, enc.ExtraArgs); err != nil {
+		return err
+	}
+	info, err := f.Probe(input)
+	args := prep.playArgs(input, p, enc, video, audio, err == nil && info.HasAudio)
+	_, err = f.run(f.ffmpegBin(), append(args, output))
+	return err
+}
+
+func (prep encoderPrep) playArgs(input string, p PlayOptions, enc EncodeOptions, video, audio string, hasAudio bool) []string {
+	filter, maps := playFilters(prep.finishFilter(playVfPrefix(p)+video), audio, hasAudio)
+	args := append(prep.inputArgs(), seekArgs(p.Start, p.End)...)
 	args = append(args, "-i", input, "-filter_complex", filter)
 	args = append(args, maps...)
-	args = append(args, enc.outputArgs()...)
-	args = append(args, output)
-	_, err := f.run(f.ffmpegBin(), args)
-	return err
+	return append(args, enc.outputArgs()...)
 }
 
 // playVfPrefix 尺寸/帧率前置滤镜（逗号结尾，空参数返回空串）。
@@ -354,11 +388,7 @@ func playVfPrefix(p PlayOptions) string {
 // playFilters 构造播放类滤镜（倒放/变速共用）：有音轨走视频+音频双路，
 // 无音轨（GIF/无声视频）只处理视频路——滤镜写死 [0:a] 会导致
 // "Error binding filtergraph" 失败。
-func playFilters(input, videoExpr, audioExpr string, f *FFmpeg) (string, []string) {
-	hasAudio := false
-	if info, err := f.Probe(input); err == nil {
-		hasAudio = info.HasAudio
-	}
+func playFilters(videoExpr, audioExpr string, hasAudio bool) (string, []string) {
 	if hasAudio {
 		return fmt.Sprintf("[0:v]%s[v];[0:a]%s[a]", videoExpr, audioExpr),
 			[]string{"-map", "[v]", "-map", "[a]"}
@@ -430,6 +460,7 @@ func tileCellWidth(mainW int) int {
 //   - scale 滤镜自身只有 iw/ih 变量，直接写 W/4 取不到主画面宽度；
 //   - scale2ref 的双输出形式（引用流随路透传）是 ffmpeg 5.1+ 才有，
 //     数值方案对 4.x 也成立。
+//
 // 居中坐标用 overlay 表达式 (W-w)/2:(H-h)/2 运行时求解（平铺图高度
 // 依水印宽高比而定，调用方无法预知）。
 //

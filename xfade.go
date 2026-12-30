@@ -48,6 +48,9 @@ type XfadeOptions struct {
 // XfadeConcat 将多个视频带转场地拼接为一个视频，同时把各片段的音频
 // 按视频轨对齐后拼接（视频与音频时长不一致时自动补静音）。
 func (f *FFmpeg) XfadeConcat(opts XfadeOptions, output string, enc EncodeOptions) error {
+	if enc.VideoCodec.isVAAPI() {
+		return ErrVAAPIUnsupported
+	}
 	n := len(opts.Clips)
 	if n < 2 {
 		return fmt.Errorf("至少需要 2 个视频才能转场拼接，收到 %d 个", n)

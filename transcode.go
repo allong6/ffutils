@@ -25,6 +25,8 @@ type TranscodeOptions struct {
 	// VideoCodec 视频编码器，见 VideoCodec 常量组；空则按输出扩展名推断
 	// （mp4/mkv->libx264, webm->libvpx-vp9），VideoCopy 表示视频流不重编码
 	VideoCodec VideoCodec
+	// VAAPIDevice 为 Linux 渲染节点，空取 /dev/dri/renderD128。Since v1.7.0.
+	VAAPIDevice string
 	// VideoBitrate 目标视频码率（如 "2M"），与 CRF 二选一，同时设置时优先 CRF
 	VideoBitrate string
 	// CRF 恒定质量（x264/x265 建议 18~28，越小质量越高），0 表示不启用
@@ -67,9 +69,9 @@ func defaultCodecFor(output string) (video, audio string) {
 	}
 }
 
-// transcodeArgs 依据 opts 构建完整的转码参数（不含 -y 与输出路径）。
+// transcodeArgs 依据 opts 构建完整的转码参数（不含输出路径）。
 // scale 表达式：只指定一边时另一边按宽高比自适应（-2 表示自动计算并保证偶数）。
-func (o TranscodeOptions) transcodeArgs(input, output string) []string {
+func (o TranscodeOptions) transcodeArgs(input, output string, prep encoderPrep) []string {
 	vcodec, acodec := string(o.VideoCodec), string(o.AudioCodec)
 	if vcodec == "" || acodec == "" {
 		dv, da := defaultCodecFor(output)
@@ -81,7 +83,7 @@ func (o TranscodeOptions) transcodeArgs(input, output string) []string {
 		}
 	}
 
-	var args []string
+	args := prep.inputArgs()
 
 	// seek 段：放在 -i 前为快速 seek（关键帧定位，转码时再精确解码）
 	if o.TrimStart > 0 {
@@ -106,8 +108,8 @@ func (o TranscodeOptions) transcodeArgs(input, output string) []string {
 	if o.Fps > 0 {
 		vf = append(vf, fmt.Sprintf("fps=%.3f", o.Fps))
 	}
-	if len(vf) > 0 && vcodec != "copy" {
-		args = append(args, "-vf", strings.Join(vf, ","))
+	if filter := prep.finishFilter(strings.Join(vf, ",")); filter != "" && vcodec != "copy" {
+		args = append(args, "-vf", filter)
 	}
 
 	// 视频编码段
@@ -126,7 +128,9 @@ func (o TranscodeOptions) transcodeArgs(input, output string) []string {
 			args = append(args, "-b:v", o.VideoBitrate)
 		}
 		// webm/mkv 等封装要求，同时保证兼容各播放器
-		args = append(args, "-pix_fmt", "yuv420p")
+		if !o.VideoCodec.isVAAPI() {
+			args = append(args, "-pix_fmt", "yuv420p")
+		}
 	}
 
 	// 音频段
@@ -150,8 +154,13 @@ func (o TranscodeOptions) transcodeArgs(input, output string) []string {
 // Transcode 转码/转格式：支持换编码器、改分辨率、改帧率、裁剪时间范围、
 // 换封装格式（由输出扩展名决定）等。最通用的单个输入 -> 单个输出方法。
 // 设置 opts.OnProgress 可获取转码进度。
+// 自 v1.7.0 起 VAAPI 自动初始化设备并在软件滤镜后上传 NV12 帧。
 func (f *FFmpeg) Transcode(input string, opts TranscodeOptions, output string) error {
-	args := opts.transcodeArgs(input, output)
+	prep := prepareEncoder(opts.VideoCodec, opts.VAAPIDevice)
+	if err := prep.validate(f.Dir, "", opts.ExtraArgs); err != nil {
+		return err
+	}
+	args := opts.transcodeArgs(input, output, prep)
 	args = append(args, output)
 	if opts.OnProgress == nil {
 		_, err := f.run(f.ffmpegBin(), args)
@@ -235,25 +244,17 @@ func (f *FFmpeg) SpeedRange(input string, start, end, speed float64, output stri
 }
 
 // SpeedOpts 变速完整版：区间 + 宽度/帧率（作为视频链前置滤镜）。
+// 自 v1.7.0 起支持 VAAPI。
 // Since v1.0.0.
 func (f *FFmpeg) SpeedOpts(input string, speed float64, p PlayOptions, output string, enc EncodeOptions) error {
 	if speed <= 0 || speed == 1 {
 		return fmt.Errorf("倍率必须为正且不等于 1: %v", speed)
 	}
-	filter, maps := playFilters(input,
-		playVfPrefix(p)+fmt.Sprintf("setpts=%.6f*PTS", 1/speed),
-		fmt.Sprintf("atempo=%.6f", speed), f)
-	args := seekArgs(p.Start, p.End)
-	args = append(args, "-i", input, "-filter_complex", filter)
-	args = append(args, maps...)
 	if enc.VideoCodec == "copy" {
 		// 变速必须重编码
 		enc.VideoCodec = ""
 	}
-	args = append(args, enc.outputArgs()...)
-	args = append(args, output)
-	_, err := f.run(f.ffmpegBin(), args)
-	return err
+	return f.runPlay(input, output, p, enc, fmt.Sprintf("setpts=%.6f*PTS", 1/speed), fmt.Sprintf("atempo=%.6f", speed))
 }
 
 // seekArgs 生成放在 -i 之前的快速 seek 参数（转码场景：关键帧定位后
@@ -364,8 +365,9 @@ func orDefaultInt(v, def int) int {
 // TranscodeCommand 返回 Transcode 将执行的完整 ffmpeg 参数串（不含可执行
 // 文件路径本身），供 GUI 做"命令预览"。注意：实际执行时若设置了
 // OnProgress，还会附加 -nostats -progress pipe:1，预览串中不含这两项。
+// 自 v1.7.0 起包含 VAAPI 设备和上传参数，预览不检查设备是否存在。
 func (f *FFmpeg) TranscodeCommand(input string, opts TranscodeOptions, output string) string {
-	args := opts.transcodeArgs(input, output)
+	args := opts.transcodeArgs(input, output, prepareEncoder(opts.VideoCodec, opts.VAAPIDevice))
 	args = append(args, output)
 	return strings.Join(args, " ")
 }

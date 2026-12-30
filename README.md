@@ -131,6 +131,10 @@ ok, err := ff.HasFilter("nnedi") // 仅 err == nil 时 ok 才表示是否编入
 | `DetectHardwareEncoders()` | 硬件编码探测：Windows NVENC/QSV/AMF，Linux NVENC/QSV/VAAPI（无 GPU 时自动跳过 VAAPI），试编码验证可用性 |
 | `DetectHardwareEncodersDetailed(HardwareProbeOptions{})` | 逐编码器、格式和 VAAPI 节点报告状态与原因，支持部分结果和超时，详见 [API](docs/API.md#探测) |
 
+Linux 使用 VAAPI 时，把详细报告中通过项的 `Codec` 和 `Device` 分别传给
+`TranscodeOptions.VideoCodec` 和 `VAAPIDevice`。变速、倒放使用
+`EncodeOptions` 的同名字段。其他视频重编码操作暂不支持 VAAPI。
+
 ### 其他
 
 | 方法 | 用途 |

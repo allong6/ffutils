@@ -6,13 +6,16 @@ import (
 )
 
 // EncodeOptions 描述输出编码参数，零值字段使用默认值。
+// 自 v1.7.0 起 VAAPI 视频编码支持 Speed / Reverse 系列，其他视频重编码操作返回 ErrVAAPIUnsupported。
 type EncodeOptions struct {
 	// VideoCodec 视频编码器，见 VideoCodec 常量组；默认 VideoH264，
 	// 设为 VideoCopy 表示流式拷贝不重编码
 	VideoCodec VideoCodec
+	// VAAPIDevice 为 Linux 渲染节点，空取 /dev/dri/renderD128。Since v1.7.0.
+	VAAPIDevice string
 	// Preset 编码速度预设，见 Preset 常量组；默认 PresetUltrafast
 	Preset Preset
-	// PixFmt 像素格式，默认 yuv420p
+	// PixFmt 像素格式，默认 yuv420p。自 v1.7.0 起 VAAPI 仅支持空值或 nv12。
 	PixFmt string
 	// AudioCodec 音频编码器，见 AudioCodec 常量组；默认 AudioAAC，
 	// 设为 AudioCopy 表示不重编码
@@ -64,7 +67,9 @@ func (o EncodeOptions) outputArgs() []string {
 				args = append(args, "-crf", strconv.Itoa(o.CRF))
 			}
 		}
-		args = append(args, "-pix_fmt", o.pixFmt())
+		if !o.videoCodec().isVAAPI() {
+			args = append(args, "-pix_fmt", o.pixFmt())
+		}
 	}
 	if o.AudioCodec == AudioCopy {
 		args = append(args, "-c:a", "copy")

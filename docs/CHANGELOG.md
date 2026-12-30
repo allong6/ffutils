@@ -21,6 +21,14 @@ ffutils 的全部功能更新、方法变更与废弃都记录在本文件，供
   旧接口候选不变，空列表仅表示没有通过项。需要区分异常与不可用时请读取新接口的
   `report.Results`，即使全局 error 非空。
 - **HEVC 候选（#9）**：新增 `VideoQSV26`、`VideoAMF26`，详细探测和 Windows 裁剪构建白名单同步补齐。
+- **VAAPI 转码与预览（#10）**：`TranscodeOptions` 和 `EncodeOptions` 新增 `VAAPIDevice`。
+  `Transcode`、命令预览、Speed 和 Reverse 系列共用设备初始化与软件滤镜后的 NV12 上传，
+  不再强制 yuv420p。默认节点为 `/dev/dri/renderD128`。
+  迁移时将 `ExtraArgs: []string{"-vaapi_device", path}` 改为 `VAAPIDevice: path`，
+  去掉手工上传链和像素格式覆盖。使用无字段名的结构体字面量请改为按字段名赋值。
+- **VAAPI 错误（#10）**：节点不可访问返回 `ErrVAAPIDevice`，保留系统错误链。
+  其他尚未适配的视频重编码操作、冲突设备及滤镜参数返回 `ErrVAAPIUnsupported`。
+  均可用 `errors.Is` 判断。
 
 ## v1.6.0（2026-10-26）
 
@@ -41,9 +49,8 @@ ffutils 的全部功能更新、方法变更与废弃都记录在本文件，供
 - **`VideoCodec` 新增 `VideoVAAPI`（`h264_vaapi`）/
   `VideoVAAPI26`（`hevc_vaapi`）**（#7）：Linux 下 AMD/Intel 开源
   驱动的 VAAPI 硬件编码，命名沿用 `VideoNVENC`/`VideoNVENC26` 的
-  `26`=H.265 惯例；可直接作为 `EncodeOptions.VideoCodec` 用于转码
-  （VAAPI 编码需 `-vaapi_device` 前置参数，调用方经 `ExtraArgs`
-  传入）。Since v1.6.0.
+  `26`=H.265 惯例。勘误：v1.6.0 的试编码已包含前置设备参数和帧上传，
+  正式转码仍缺少这两步，输出侧 `ExtraArgs` 无法完整补齐。迁移见 v1.7.0 的 #10。
 
 ## v1.5.0（2026-10-19）
 

@@ -34,6 +34,9 @@ func (t MixTrack) normalized() MixTrack {
 // 延迟到 StartAt 后以 Volume 混音；总时长短于视频时自动补静音，
 // 输出时长以视频为准。
 func (f *FFmpeg) MixAudio(video string, tracks []MixTrack, output string, enc EncodeOptions) error {
+	if enc.VideoCodec.isVAAPI() {
+		return ErrVAAPIUnsupported
+	}
 	if len(tracks) == 0 {
 		return fmt.Errorf("至少需要一路音频轨")
 	}
@@ -138,6 +141,9 @@ func (f *FFmpeg) MixAudio(video string, tracks []MixTrack, output string, enc En
 // 等价于纯配乐。输出时长以视频为准。与 ReplaceAudio 的区别：后者
 // 丢弃原声，本方法混合保留。
 func (f *FFmpeg) MixBackground(video, bgm string, mainVol, bgmVol float64, loop bool, output string, enc EncodeOptions) error {
+	if enc.VideoCodec.isVAAPI() {
+		return ErrVAAPIUnsupported
+	}
 	if mainVol <= 0 {
 		mainVol = 1
 	}

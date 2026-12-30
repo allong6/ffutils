@@ -38,6 +38,7 @@ ffutils 是纯 Go 的 ffmpeg/ffprobe 工具包：
 ffmpeg.go       入口结构体 FFmpeg、New()、CheckVersion、run() 统一执行
 probe.go        Probe()：一次 ffprobe 返回全部流信息（JSON 解析）
 options.go      EncodeOptions 编码参数（零值默认）与参数拼装
+encoder.go      VAAPI 节点校验、输入前设备参数与软件滤镜后的硬件帧上传（试编码、预览和执行共用）
 enums.go        开放枚举（VideoCodec/AudioCodec/Preset/TransitionType）
                 + 封闭枚举（Position/FitMode/Rotation/Dither/PipEndAction/ComposeLayout）
 transcode.go    Transcode/Remux/Trim/Mute/ReplaceAudio/Speed(SpeedRange/SpeedOpts)/

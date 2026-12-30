@@ -43,6 +43,9 @@ type GridOptions struct {
 // ComposeGridOpts 带选项的宫格合成（ComposeGrid/ComposeGridAudio 的
 // 完整版；后续新选项都加在这里）。
 func (f *FFmpeg) ComposeGridOpts(clips []string, o GridOptions, output string, enc EncodeOptions) error {
+	if enc.VideoCodec.isVAAPI() {
+		return ErrVAAPIUnsupported
+	}
 	cols, rows := o.Cols, o.Rows
 	audio := o.Audio
 	if cols < 1 || rows < 1 {
@@ -253,6 +256,9 @@ const (
 // PictureInPicture 画中画：主画面全屏，小画面叠加在角落（直播摄像头小窗、
 // 素材对比等场景）。输出时长以主画面为准。
 func (f *FFmpeg) PictureInPicture(main, pip string, opts PiPOptions, output string, enc EncodeOptions) error {
+	if enc.VideoCodec.isVAAPI() {
+		return ErrVAAPIUnsupported
+	}
 	mainInfo, err := f.Probe(main)
 	if err != nil {
 		return fmt.Errorf("探测主画面失败: %w", err)

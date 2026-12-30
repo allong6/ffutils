@@ -843,6 +843,112 @@ func TestPictureInPicture(t *testing.T) {
 	}
 }
 
+func TestVAAPICommand(t *testing.T) {
+	ff := New()
+	for _, codec := range []VideoCodec{VideoVAAPI, VideoVAAPI26} {
+		for _, resize := range []bool{false, true} {
+			opts := TranscodeOptions{VideoCodec: codec}
+			device := vaapiRenderNode
+			filter := "format=nv12,hwupload"
+			if resize {
+				opts.Width, opts.Fps, opts.TrimStart = 1280, 25, 1
+				opts.VAAPIDevice = "/dev/dri/./renderD129"
+				device = "/dev/dri/renderD129"
+				filter = "scale=1280:-2,fps=25.000," + filter
+			}
+			cmd := ff.TranscodeCommand("in.mp4", opts, "out.mp4")
+			if !strings.HasPrefix(cmd, "-vaapi_device "+device+" ") ||
+				!strings.Contains(cmd, "-i in.mp4 -vf "+filter+" -c:v "+string(codec)+" -c:a aac -y out.mp4") ||
+				strings.Count(cmd, "-vf ") != 1 || strings.Contains(cmd, "-pix_fmt") {
+				t.Fatal(cmd)
+			}
+			trial := strings.Join(trialArgs(codec, opts.VAAPIDevice), " ")
+			if !strings.Contains(trial, "-vaapi_device "+device+" -f lavfi -i ") ||
+				!strings.Contains(trial, "-vf format=nv12,hwupload -c:v "+string(codec)) {
+				t.Fatal(trial)
+			}
+		}
+	}
+	for _, codec := range []VideoCodec{VideoCopy, VideoH264, VideoNVENC} {
+		cmd := ff.TranscodeCommand("a", TranscodeOptions{VideoCodec: codec, VAAPIDevice: "other", Width: 640}, "b.mp4")
+		if strings.Contains(cmd, "vaapi") || strings.Contains(cmd, "hwupload") ||
+			(strings.Contains(cmd, "-pix_fmt yuv420p") != (codec != VideoCopy)) ||
+			(strings.Contains(cmd, "-vf ") != (codec != VideoCopy)) {
+			t.Fatal(cmd)
+		}
+	}
+}
+
+func TestVAAPIPlaybackAndErrors(t *testing.T) {
+	ff := New()
+	enc := EncodeOptions{VideoCodec: VideoVAAPI26, VAAPIDevice: "missing"}
+	ff.Dir = t.TempDir()
+	for _, op := range []string{"reverse", "setpts=0.500000*PTS"} {
+		prep := prepareEncoder(enc.VideoCodec, enc.VAAPIDevice)
+		args := prep.playArgs("in", PlayOptions{Width: 640, Fps: 25}, enc, op, "areverse", true)
+		cmd := strings.Join(args, " ")
+		if !strings.Contains(cmd, "-vaapi_device missing -i in -filter_complex [0:v]fps=25.000,scale=640:-2,"+op+",format=nv12,hwupload[v];[0:a]areverse[a]") ||
+			strings.Contains(cmd, "-pix_fmt") {
+			t.Fatal(cmd)
+		}
+	}
+	for _, err := range []error{
+		ff.Transcode("in", TranscodeOptions{VideoCodec: VideoVAAPI, VAAPIDevice: "missing"}, "out"),
+		ff.Speed("in", 2, "out", enc), ff.Reverse("in", "out", enc),
+	} {
+		if !errors.Is(err, ErrVAAPIDevice) || !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("缺失节点: %v", err)
+		}
+	}
+	enc.PixFmt = "yuv420p"
+	_, writerErr := ff.NewFrameWriter(FrameWriterOptions{Encode: enc})
+	for _, err := range []error{
+		ff.Reverse("in", "out", enc), ff.XfadeConcat(XfadeOptions{}, "out", enc), writerErr,
+		ff.Transcode("in", TranscodeOptions{VideoCodec: VideoVAAPI, ExtraArgs: []string{"-vf", "scale=1:1"}}, "out"),
+	} {
+		if !errors.Is(err, ErrVAAPIUnsupported) {
+			t.Fatalf("未支持组合: %v", err)
+		}
+	}
+}
+
+func TestVAAPITranscode(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("仅 Linux VAAPI")
+	}
+	ff := testFF(t)
+	report, err := ff.DetectHardwareEncodersDetailed(HardwareProbeOptions{})
+	if err != nil {
+		t.Log(err)
+	}
+	tested := false
+	for _, r := range report.Results {
+		if !r.Codec.isVAAPI() || r.Status != ProbeAvailable {
+			continue
+		}
+		tested = true
+		t.Run(string(r.Codec)+"_"+filepath.Base(r.Device), func(t *testing.T) {
+			out := filepath.Join(outDir(t), "short.mp4")
+			opts := TranscodeOptions{VideoCodec: r.Codec, VAAPIDevice: r.Device, TrimEnd: 1, Width: 640, Height: 360, Fps: 25}
+			if err := ff.Transcode(clip(t, "04_waterfall.mp4"), opts, out); err != nil {
+				t.Fatal(err)
+			}
+			assertFileExists(t, out)
+			info, err := ff.Probe(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertDuration(t, ff, out, 1, 0.15)
+			if !info.HasAudio || !info.HasVideo || info.Video.Codec != r.Format || info.Video.Width != 640 || info.Video.Height != 360 || math.Abs(info.Video.FrameRate-25) > 0.1 {
+				t.Fatalf("输出不符合预期: %+v, video=%+v", info, info.Video)
+			}
+		})
+	}
+	if !tested {
+		t.Skip("没有试编码通过的 VAAPI 设备")
+	}
+}
+
 func TestTranscodeCommand(t *testing.T) {
 	ff := testFF(t)
 	cmd := ff.TranscodeCommand("in.mp4", TranscodeOptions{Width: 640, CRF: 23, TrimStart: 10, TrimEnd: 20}, "out.mp4")
@@ -1252,14 +1358,16 @@ func TestRefreshFiltersRetry(t *testing.T) {
 
 func TestHardwareProbeMixed(t *testing.T) {
 	const list = " V....D h264_nvenc NVENC\n V..... hevc_qsv QSV\n V....D h264_vaapi VAAPI\n V....D hevc_vaapi VAAPI\n"
-	nodes := func() ([]string, error) { return []string{"renderD128", "renderD129"}, nil }
+	nodes := func() ([]renderNode, error) {
+		return []renderNode{{"renderD128", os.ErrPermission}, {"renderD129", nil}}, nil
+	}
 	run := func(args []string) (string, error) {
 		cmd := strings.Join(args, " ")
 		switch {
 		case strings.Contains(cmd, "-encoders"):
 			return list, nil
 		case strings.Contains(cmd, "renderD128"):
-			return "Permission denied", os.ErrPermission
+			t.Fatal("无权限的节点不应启动试编码")
 		case strings.Contains(cmd, "hevc_qsv"):
 			return "", context.DeadlineExceeded
 		case strings.Contains(cmd, "renderD129") && !strings.Contains(cmd, "format=nv12,hwupload"):
@@ -1309,7 +1417,7 @@ func TestHardwareProbeFailures(t *testing.T) {
 			t.Fatal(r)
 		}
 	}
-	report, err = probeHardware("linux", func() ([]string, error) { return nil, os.ErrPermission }, func(args []string) (string, error) {
+	report, err = probeHardware("linux", func() ([]renderNode, error) { return nil, os.ErrPermission }, func(args []string) (string, error) {
 		if args[1] == "-encoders" {
 			return " V....D h264_nvenc H264\n V....D h264_vaapi H264", nil
 		}

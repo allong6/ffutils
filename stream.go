@@ -128,6 +128,9 @@ type FrameWriter struct {
 //	w.Write(jpegBytes) // 每次写入完整的一帧图片
 //	w.Close()          // 关闭管道并等待编码完成
 func (f *FFmpeg) NewFrameWriter(opts FrameWriterOptions) (*FrameWriter, error) {
+	if opts.Encode.VideoCodec.isVAAPI() {
+		return nil, ErrVAAPIUnsupported
+	}
 	if opts.Width <= 0 || opts.Height <= 0 || opts.Fps <= 0 {
 		return nil, fmt.Errorf("Width/Height/Fps 必须为正数: %d x %d @ %d", opts.Width, opts.Height, opts.Fps)
 	}

@@ -90,7 +90,12 @@ func (f *FFmpeg) DetectHardwareEncodersDetailed(opts HardwareProbeOptions) (Hard
 	return probeHardware(runtime.GOOS, renderNodes, run, deadline)
 }
 
-func renderNodes() ([]string, error) {
+type renderNode struct {
+	path string
+	err  error
+}
+
+func renderNodes() ([]renderNode, error) {
 	const dir = "/dev/dri"
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -99,17 +104,18 @@ func renderNodes() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var nodes []string
+	var nodes []renderNode
 	for _, e := range entries {
 		suffix, ok := strings.CutPrefix(e.Name(), "renderD")
 		if ok && suffix != "" && strings.Trim(suffix, "0123456789") == "" && !e.IsDir() {
-			nodes = append(nodes, filepath.Join(dir, e.Name()))
+			path := filepath.Join(dir, e.Name())
+			nodes = append(nodes, renderNode{path, checkRenderNode(path)})
 		}
 	}
 	return nodes, nil
 }
 
-func probeHardware(platform string, devices func() ([]string, error), run func([]string) (string, error), deadline time.Time) (HardwareProbeReport, error) {
+func probeHardware(platform string, devices func() ([]renderNode, error), run func([]string) (string, error), deadline time.Time) (HardwareProbeReport, error) {
 	var report HardwareProbeReport
 	add := func(codec VideoCodec, device string, status ProbeStatus, reason ProbeReason, diag string) {
 		format, _, _ := strings.Cut(string(codec), "_")
@@ -128,13 +134,13 @@ func probeHardware(platform string, devices func() ([]string, error), run func([
 			global = errors.New("无法识别 ffmpeg -encoders 输出")
 		}
 	}
-	var nodes []string
+	var nodes []renderNode
 	var nodeErr error
 	if platform == "linux" && global == nil && (encoders[string(VideoVAAPI)] || encoders[string(VideoVAAPI26)]) {
 		nodes, nodeErr = devices()
 	}
 	for _, codec := range []VideoCodec{VideoNVENC, VideoNVENC26, VideoQSV, VideoQSV26, VideoAMF, VideoAMF26, VideoVAAPI, VideoVAAPI26} {
-		vaapi := codec == VideoVAAPI || codec == VideoVAAPI26
+		vaapi := codec.isVAAPI()
 		switch {
 		case (vaapi && platform != "linux") || ((codec == VideoAMF || codec == VideoAMF26) && platform != "windows"):
 			add(codec, "", ProbeSkipped, ProbeNotCovered, "")
@@ -157,11 +163,23 @@ func probeHardware(platform string, devices func() ([]string, error), run func([
 			add(codec, "", ProbeUnavailable, ProbeNoDevice, "")
 			continue
 		}
-		targets := []string{""}
+		targets := []renderNode{{}}
 		if vaapi {
 			targets = nodes
 		}
-		for _, device := range targets {
+		for _, node := range targets {
+			device := node.path
+			if node.err != nil {
+				why := ProbeUnknown
+				if errors.Is(node.err, os.ErrPermission) {
+					why = ProbePermissionDenied
+				}
+				if errors.Is(node.err, os.ErrNotExist) {
+					why = ProbeNoDevice
+				}
+				add(codec, device, ProbeFailed, why, node.err.Error())
+				continue
+			}
 			if time.Until(deadline) <= 0 {
 				add(codec, device, ProbeSkipped, ProbeTimeout, "整体探测超时")
 				continue
