@@ -52,6 +52,7 @@ ok, err := ff.HasFilter("nnedi") // 仅 err == nil 时 ok 才表示是否编入
 | 方法 | 用途 |
 |---|---|
 | `Transcode(input, opts, output)` | 通用转码：编码器/分辨率/帧率/裁剪，格式由扩展名决定 |
+| `PreflightTranscode(input, opts, output, check)` | 逐任务试编码指定软编或硬编，报告生效参数、忽略项和未验证范围。仅用输出扩展名，不写目标文件。见 [预检与失败处理](docs/API.md#编码预检与失败处理) |
 | `Remux(input, output)` | 仅换封装（流拷贝，秒级） |
 | `Trim(input, start, end, output)` | 截片段（流拷贝，关键帧对齐） |
 | `Speed(input, 2.0, output, enc)` | 整条变速（音画同步） |

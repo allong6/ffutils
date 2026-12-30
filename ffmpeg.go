@@ -50,17 +50,20 @@ func (f *FFmpeg) CheckVersion(toolPath string) error {
 	return nil
 }
 
+func (f *FFmpeg) commandContext() (context.Context, context.CancelFunc) {
+	if f.Timeout > 0 {
+		return context.WithTimeout(context.Background(), f.Timeout)
+	}
+	return context.Background(), func() {}
+}
+
 // run 统一的命令执行入口：
 //   - 合并 stdout/stderr，便于失败时还原 ffmpeg 的实际报错；
 //   - Timeout 到点杀掉子进程并标注超时（避免僵尸 ffmpeg 卡死上层业务）；
 //   - 失败时只带输出末尾 15 行，完整日志对调用方通常是噪音。
 func (f *FFmpeg) run(name string, args []string) (string, error) {
-	ctx := context.Background()
-	if f.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, f.Timeout)
-		defer cancel()
-	}
+	ctx, cancel := f.commandContext()
+	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	hideConsole(cmd)
 	if f.Dir != "" {

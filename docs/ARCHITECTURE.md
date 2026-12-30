@@ -39,6 +39,8 @@ ffmpeg.go       入口结构体 FFmpeg、New()、CheckVersion、run() 统一执�
 probe.go        Probe()：一次 ffprobe 返回全部流信息（JSON 解析）
 options.go      EncodeOptions 编码参数（零值默认）与参数拼装
 encoder.go      VAAPI 节点校验、输入前设备参数与软件滤镜后的硬件帧上传（试编码、预览和执行共用）
+preflight.go    PreflightTranscode（真实或合成短样本，复用 transcode.go 的 VideoEncoding，空输出）
+encode_error.go EncodeError（失败阶段、原因与输出文件状态分别判断，保留底层错误）
 enums.go        开放枚举（VideoCodec/AudioCodec/Preset/TransitionType）
                 + 封闭枚举（Position/FitMode/Rotation/Dither/PipEndAction/ComposeLayout）
 transcode.go    Transcode/Remux/Trim/Mute/ReplaceAudio/Speed(SpeedRange/SpeedOpts)/
@@ -70,7 +72,25 @@ go vet ./... && go build ./...
 go test ./...   # 需 bin/ 下 ffmpeg/ffprobe + test/ 素材，缺失自动 skip
 ```
 
-产物 → `test/output/<用例名>/`，人工确认 → `test/output/REVIEW.md`。
+产物 → `test/output/ffutils/<批次时间>/<用例名>/`，人工确认 → `test/output/REVIEW.md`。
+
+### v1.8.0 编码预检兼容性（#11）
+
+不按主次版本推测编码器或滤镜是否可用。以实际参数试编码，要求进程成功退出、
+收到 `progress=end` 且编码帧数为正。按部署的引擎分别运行以下回归。
+
+```bash
+go test -count=1 -v -run '^Test(Preflight|EncodingUnsupported|EncodeFailure|TranscodeFailure|TranscodeProgress|TranscodeCommand|FFmpegVersion)' .
+```
+
+| 实测平台 | FFmpeg 自报版本 | 主要覆盖 |
+|---|---|---|
+| Windows x64 | n4.4.4-6、8.1.2 Essentials、8.1.2 本库裁剪构建 | 真实与合成源、硬编与软编、尺寸超限、像素格式协商、旧版路径报错、回调取消与目标文件保护 |
+| Linux x64（WSL） | n8.1.3-18 | 同一组核心预检与错误回归。测试文件与本地标记为 8.1.2 的 Linux 包内文件哈希一致 |
+
+本机 NVENC 和 libx264 短样本通过。Windows 另测 HEVC NVENC 和 libx265 通过，
+QSV、AMF 仅验证失败分支。Linux 无 VAAPI 设备，成功路径需有设备时复验。
+缺依赖、设备忙、磁盘满等错误另有可控诊断用例。以上结果仅代表被测环境。
 
 ## 5. tools/build-ffmpeg
 

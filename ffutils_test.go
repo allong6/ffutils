@@ -711,6 +711,250 @@ func TestHLS_RoundTrip(t *testing.T) {
 	}
 }
 
+func TestPreflightTranscodeSample(t *testing.T) {
+	ff := testFF(t)
+	version, err := ff.run(ff.ffmpegBin(), []string{"-version"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log(strings.SplitN(version, "\n", 2)[0])
+	dst := filepath.Join(outDir(t), "existing.mp4")
+	const content = "原有成片"
+	if err := os.WriteFile(dst, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkOutput := func() {
+		t.Helper()
+		if got, err := os.ReadFile(dst); err != nil || string(got) != content {
+			t.Fatal("预检改动了目标文件", err)
+		}
+	}
+	opts := TranscodeOptions{Width: 320, Height: 240, Fps: 20, TrimStart: 1, TrimEnd: 1.5, CRF: 21, VideoBitrate: "2M", OnProgress: func(Progress) error { t.Error("预检不应回调"); return nil }}
+	src := clip(t, "04_waterfall.mp4")
+	r, err := ff.PreflightTranscode(src, opts, dst, PreflightOptions{})
+	if err != nil || r.Synthetic || r.Frames != 10 || r.SampleSeconds != 0.5 || r.Codec != VideoH264 || r.CRF != 21 || r.Preset != PresetMedium || r.VideoBitrate != "" || strings.Join(r.Ignored, ",") != "VideoBitrate" || len(r.Unverified) == 0 {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if !strings.Contains(ff.TranscodeCommand(src, opts, dst), strings.Join(r.videoArgs(), " ")) {
+		t.Fatal("预检和正式参数不一致")
+	}
+	checkOutput()
+	empty := opts
+	empty.TrimStart, empty.TrimEnd = 3600, 3601
+	if result, err := ff.PreflightTranscode(src, empty, dst, PreflightOptions{}); err == nil || result.Frames != 0 {
+		t.Fatalf("空样本不应通过: %+v %v", result, err)
+	}
+	checkOutput()
+	for _, candidate := range ff.DetectHardwareEncoders() {
+		if candidate.Codec != VideoNVENC {
+			continue
+		}
+		hw := opts
+		hw.VideoCodec = candidate.Codec
+		sample, err := ff.PreflightTranscode(src, hw, dst, PreflightOptions{})
+		if err != nil || sample.Frames != r.Frames || sample.VideoBitrate != "2M" || sample.CRF != 0 {
+			t.Fatalf("NVENC 短样本: %+v %v", sample, err)
+		}
+		t.Logf("NVENC 与 libx264 对同一片段各编码 %d 帧", sample.Frames)
+		checkOutput()
+	}
+	opts.VideoCodec = "libx265_missing"
+	_, err = ff.PreflightTranscode(src, opts, dst, PreflightOptions{})
+	var failure *EncodeError
+	if !errors.As(err, &failure) || !errors.Is(err, ErrEncoderInit) || !errors.Is(err, ErrEncodingUnsupported) || failure.Output != OutputUntouched || failure.Reason != ProbeEncoderMissing {
+		t.Fatalf("缺编: %+v %v", failure, err)
+	}
+	checkOutput()
+	opts.ExtraArgs = []string{"-y", dst}
+	_, err = ff.PreflightTranscode(src, opts, dst, PreflightOptions{})
+	if !errors.As(err, &failure) || failure.Stage != StageOptions || failure.Output != OutputUntouched {
+		t.Fatal(err)
+	}
+	checkOutput()
+}
+
+func TestPreflightTranscodeSynthetic(t *testing.T) {
+	ff := testFF(t)
+	dst := filepath.Join(outDir(t), "unused.mp4")
+	opts := TranscodeOptions{Width: 320, Height: 240, Fps: 10, VideoCodec: VideoH264, PixFmt: "yuv420p"}
+	check := PreflightOptions{SampleSeconds: 0.3}
+	r, err := ff.PreflightTranscode("", opts, dst, check)
+	if err != nil || !r.Synthetic || r.Frames != 3 || r.PixFmt != "yuv420p" {
+		t.Fatalf("%+v %v", r, err)
+	}
+	opts.Width = 321 // yuv420p + libx264 要求偶数宽度
+	r, err = ff.PreflightTranscode("", opts, dst, check)
+	var failure *EncodeError
+	if !errors.As(err, &failure) || !errors.Is(err, ErrEncodingUnsupported) || failure.Output != OutputUntouched || r.Frames != 0 {
+		t.Fatalf("不能用小尺寸通过推断目标可用: %+v %v", r, err)
+	}
+	opts.Width = 320
+	opts.PixFmt = "rgb24"
+	if r, err = ff.PreflightTranscode("", opts, dst, check); !errors.Is(err, ErrEncodingUnsupported) || r.FallbackPixFmt == "" {
+		t.Fatalf("不能把自动替换的像素格式报告为通过: %+v %v", r, err)
+	}
+	if _, err := os.Stat(dst); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("预检意外创建输出: %v", err)
+	}
+	if _, err = ff.PreflightTranscode("", TranscodeOptions{VideoCodec: VideoCopy}, dst, check); !errors.As(err, &failure) || failure.Stage != StageOptions {
+		t.Fatal("流复制不能验证编码器")
+	}
+}
+
+func TestPreflightTranscodeParameters(t *testing.T) {
+	ff := &FFmpeg{FFmpegPath: filepath.Join(t.TempDir(), "no-tool")}
+	for _, codec := range []VideoCodec{VideoH264, VideoH265, VideoNVENC, VideoQSV26, VideoAMF, VideoVAAPI} {
+		o := TranscodeOptions{VideoCodec: codec, CRF: 20, Preset: PresetUltrafast, VideoBitrate: "2M", Width: 1280, Fps: 25}
+		r, err := ff.PreflightTranscode("in.mp4", o, "out.mp4", PreflightOptions{})
+		var failure *EncodeError
+		if !errors.As(err, &failure) || failure.Output != OutputUntouched {
+			t.Fatal(err)
+		}
+		if !codec.isVAAPI() && failure.Stage != StageStart {
+			t.Fatalf("工具启动失败归因错误: %s", failure.Stage)
+		}
+		if codec == VideoH264 || codec == VideoH265 {
+			if r.CRF != 20 || r.Preset != PresetUltrafast || r.VideoBitrate != "" || strings.Join(r.Ignored, ",") != "VideoBitrate" {
+				t.Fatal(r)
+			}
+		} else if r.CRF != 0 || r.Preset != "" || r.VideoBitrate != "2M" || strings.Join(r.Ignored, ",") != "CRF,Preset" {
+			t.Fatal(r)
+		}
+		if codec == VideoVAAPI && (r.Filter != "scale=1280:-2,fps=25.000,format=nv12,hwupload" || r.Device != vaapiRenderNode || r.PixFmt != "nv12") {
+			t.Fatal(r)
+		}
+	}
+}
+
+func TestEncodingUnsupported(t *testing.T) {
+	for log, reason := range map[string]ProbeReason{
+		"Unknown input format: 'lavfi'":                                  ProbeDependencyMissing,
+		"No such filter: 'testsrc'":                                      ProbeDependencyMissing,
+		"No such filter: 'hwupload'":                                     ProbeDependencyMissing,
+		"Requested output format 'null' is not known.":                   ProbeDependencyMissing,
+		"Requested output format 'null' is not a suitable output format": ProbeDependencyMissing,
+		"Unrecognized option 'progress'.":                                ProbeUnsupported,
+		"Error applying option 'rate' to filter 'fps': Option not found": ProbeUnsupported,
+		"Unknown pixel format requested: xyz":                            ProbeUnsupported,
+		"[h264_nvenc @ 001] Cannot load libcuda.so.1":                    ProbeDependencyMissing,
+	} {
+		e := encodeFailure(VideoNVENC, log, errors.New("exit status 1"), OutputUntouched, "", "")
+		if !errors.Is(e, ErrEncodingUnsupported) || e.Reason != reason || e.Stage == StageUnknown {
+			t.Errorf("%q: %s %s", log, e.Stage, e.Reason)
+		}
+	}
+	for _, log := range []string{"", "frame=0\nprogress=end", "frame=9\nprogress=continue", "frame=foo\nprogress=end", "frame=2\nprogress=continue\nprogress=end"} {
+		if n := preflightFrames(log); n != 0 {
+			t.Errorf("缺失或无效进度不应通过: %q, %d", log, n)
+		}
+	}
+	ff := New()
+	for _, opts := range []TranscodeOptions{{VideoCodec: VideoCopy}, {ExtraArgs: []string{"-y", "other.mp4"}}} {
+		if _, err := ff.PreflightTranscode("", opts, "out.mp4", PreflightOptions{}); !errors.Is(err, ErrEncodingUnsupported) {
+			t.Fatal(err)
+		}
+	}
+	for _, opts := range []TranscodeOptions{{Fps: math.NaN()}, {TrimEnd: math.Inf(1)}, {TrimStart: 2, TrimEnd: 1}, {Width: 640}} {
+		_, err := ff.PreflightTranscode("", opts, "out.mp4", PreflightOptions{})
+		var e *EncodeError
+		if !errors.As(err, &e) || e.Stage != StageOptions || e.Output != OutputUntouched || errors.Is(err, ErrEncodingUnsupported) {
+			t.Fatal(err)
+		}
+	}
+	ff.Timeout = time.Nanosecond
+	_, err := ff.PreflightTranscode("", TranscodeOptions{Width: 320, Height: 240, Fps: 25}, "out.mp4", PreflightOptions{})
+	var failure *EncodeError
+	if !errors.As(err, &failure) || failure.Stage != StageTimeout || !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrEncodingUnsupported) {
+		t.Fatalf("超时不能归为缺少能力: %v", err)
+	}
+}
+
+func TestEncodeFailureClassification(t *testing.T) {
+	for _, tc := range []struct {
+		codec VideoCodec
+		log   string
+		stage EncodeStage
+	}{
+		{VideoNVENC, "[h264_nvenc @ 001] Width 10000 exceeds 4096\n[h264_nvenc @ 001] No capable devices found", StageOptions},
+		{VideoQSV, "Incompatible pixel format 'yuv420p' for codec 'h264_qsv', auto-selecting format 'nv12'\n[h264_qsv @ 001] Error initializing an internal MFX session: unsupported (-3)", StageDeviceInit},
+		{VideoAMF, "[h264_amf @ 001] DLL amfrt64.dll failed to open", StageDeviceInit},
+	} {
+		e := encodeFailure(tc.codec, tc.log, errors.New("exit status 1"), OutputUntouched, "", "")
+		if e.Stage != tc.stage || e.Diagnostic == "" || errors.Is(e, ErrEncodingUnsupported) != (tc.codec != VideoQSV) {
+			t.Errorf("%s: %s %s", tc.codec, e.Stage, e.Reason)
+		}
+	}
+	const busy = "[h264_nvenc @ 001] OpenEncodeSessionEx failed: device or resource busy"
+	for _, tc := range []struct {
+		log      string
+		stage    EncodeStage
+		sentinel error
+	}{
+		{busy, StageDeviceInit, ErrDeviceInit},
+		{"[vost#0:0/h264_nvenc @ 001] Error while opening encoder", StageEncoderInit, ErrEncoderInit},
+		{busy + "\nError opening input file corrupt.mp4", StageInput, nil},
+		{busy + "\nNo such filter: test", StageFilter, nil},
+		{busy + "\nNo space left on device", StageWrite, nil},
+		{"[h264_nvenc @ 001] Device or resource busy", StageUnknown, nil},
+		{"[aost#0:1/aac @ 001] Error while opening encoder", StageUnknown, nil},
+		{"Conversion failed!", StageUnknown, nil},
+	} {
+		cause := errors.New("exit status 1")
+		e := encodeFailure(VideoNVENC, tc.log, cause, OutputUnknown, "", "")
+		if e.Stage != tc.stage || e.Output != OutputUnknown || !errors.Is(e, cause) || errors.Is(e, ErrDeviceInit) != (tc.sentinel == ErrDeviceInit) || errors.Is(e, ErrEncoderInit) != (tc.sentinel == ErrEncoderInit) {
+			t.Errorf("%q: %s %s", tc.log, e.Stage, e.Output)
+		}
+		if tc.log == busy && (e.Reason != ProbeDeviceBusy || errors.Is(e, ErrEncodingUnsupported)) {
+			t.Fatal(e.Reason)
+		}
+	}
+	if e := encodeFailure(VideoNVENC, busy, context.DeadlineExceeded, OutputUnknown, "", ""); e.Stage != StageTimeout || errors.Is(e, ErrDeviceInit) {
+		t.Fatal(e)
+	}
+}
+
+func TestTranscodeFailureSafety(t *testing.T) {
+	ff := testFF(t)
+	dir := outDir(t)
+	src := clip(t, "04_waterfall.mp4")
+	for _, progress := range []bool{false, true} {
+		o := TranscodeOptions{VideoCodec: "libx265_missing", TrimEnd: 0.5, Width: 320}
+		if progress {
+			o.OnProgress = func(Progress) error { return nil }
+		}
+		dst := filepath.Join(dir, fmt.Sprintf("existing-%t.mp4", progress))
+		if err := os.WriteFile(dst, []byte("existing"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		err := ff.Transcode(src, o, dst)
+		var failure *EncodeError
+		if !errors.As(err, &failure) || !errors.Is(err, ErrEncoderInit) || failure.Output == OutputUntouched {
+			t.Fatalf("首帧之前不等于未写入: %v", err)
+		}
+		o.VideoCodec = VideoH264
+		err = ff.Transcode(src, o, filepath.Join(dir, "missing", "out.mp4"))
+		if !errors.As(err, &failure) || failure.Stage != StageWrite || errors.Is(err, ErrEncoderInit) {
+			t.Fatalf("输出失败: %v", err)
+		}
+		err = ff.Transcode(filepath.Join(dir, "missing.mp4"), o, dst)
+		if !errors.As(err, &failure) || failure.Stage != StageInput || errors.Is(err, ErrDeviceInit) || errors.Is(err, ErrEncoderInit) {
+			t.Fatalf("输入失败: %v", err)
+		}
+		o.VideoCodec = VideoVAAPI
+		o.VAAPIDevice = filepath.Join(dir, "renderD999")
+		err = ff.Transcode(src, o, dst)
+		if !errors.As(err, &failure) || !errors.Is(err, ErrDeviceInit) || !errors.Is(err, os.ErrNotExist) || failure.Output != OutputUntouched {
+			t.Fatal(err)
+		}
+	}
+	cancel := errors.New("用户停止")
+	err := ff.Transcode(src, TranscodeOptions{Width: 320, TrimEnd: 1, OnProgress: func(Progress) error { return cancel }}, filepath.Join(dir, "cancel.mp4"))
+	var failure *EncodeError
+	if !errors.As(err, &failure) || failure.Stage != StageCanceled || !errors.Is(err, cancel) || errors.Is(err, ErrDeviceInit) || failure.Output != OutputTouched {
+		t.Fatalf("取消: %v", err)
+	}
+}
+
 func TestTranscodeProgress(t *testing.T) {
 	ff := testFF(t)
 	var got Progress

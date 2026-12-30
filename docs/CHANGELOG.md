@@ -13,7 +13,17 @@ ffutils 的全部功能更新、方法变更与废弃都记录在本文件，供
 
 ## Unreleased
 
-（暂无——下一次功能更新写在这里，发版时更名为版本号 + 日期。）
+- **按输出配置预检（#11）**：新增 `PreflightTranscode`、`PreflightOptions`、
+  `PreflightResult` 和 `VideoEncoding`。可用真实片段或合成源分别检查软编与硬编。
+  仅按输出扩展名推断编码器，不写目标。显式报告忽略项及未验证范围。
+- **像素格式（#11）**：新增 `TranscodeOptions.PixFmt`，零值保留原默认。
+  使用无字段名结构体字面量的调用方请改为按字段名赋值，例如
+  `TranscodeOptions{VideoCodec: VideoH264, PixFmt: "yuv420p"}`。
+- **转码失败分类（#11）**：`Transcode` 和预检支持 `errors.As` 取得 `*EncodeError`，
+  通过 `EncodeStage`、`OutputState` 分别判断原因和写入状态。用 `errors.Is`
+  匹配 `ErrDeviceInit`、`ErrEncoderInit`、`ErrEncodingUnsupported`、`ErrPreflightUnverified`，
+  保留原错误链。明确不支持的参数组合可查 `ProbeUnsupported`。带进度执行的超时
+  支持匹配 `context.DeadlineExceeded`。详见 [预检与失败处理](API.md#编码预检与失败处理)。
 
 ## v1.7.0（2026-12-30）
 

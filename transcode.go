@@ -27,11 +27,13 @@ type TranscodeOptions struct {
 	VideoCodec VideoCodec
 	// VAAPIDevice 为 Linux 渲染节点，空取 /dev/dri/renderD128。Since v1.7.0.
 	VAAPIDevice string
-	// VideoBitrate 目标视频码率（如 "2M"），与 CRF 二选一，同时设置时优先 CRF
+	// PixFmt 输出像素格式，默认 yuv420p，VAAPI 仅支持空值或 nv12。Since v1.8.0.
+	PixFmt string
+	// VideoBitrate 目标视频码率（如 "2M"），libx264/libx265 同时设置 CRF 时优先 CRF
 	VideoBitrate string
-	// CRF 恒定质量（x264/x265 建议 18~28，越小质量越高），0 表示不启用
+	// CRF 仅对 libx264/libx265 生效，建议 18~28，越小质量越高，0 表示不启用
 	CRF int
-	// Preset 编码速度预设，见 Preset 常量组；默认 PresetMedium
+	// Preset 仅对 libx264/libx265 生效，见 Preset 常量组；默认 PresetMedium
 	// （转码默认比剪辑类更注重画质）
 	Preset Preset
 
@@ -69,34 +71,31 @@ func defaultCodecFor(output string) (video, audio string) {
 	}
 }
 
-// transcodeArgs 依据 opts 构建完整的转码参数（不含输出路径）。
-// scale 表达式：只指定一边时另一边按宽高比自适应（-2 表示自动计算并保证偶数）。
-func (o TranscodeOptions) transcodeArgs(input, output string, prep encoderPrep) []string {
-	vcodec, acodec := string(o.VideoCodec), string(o.AudioCodec)
-	if vcodec == "" || acodec == "" {
-		dv, da := defaultCodecFor(output)
-		if vcodec == "" {
-			vcodec = dv
-		}
-		if acodec == "" {
-			acodec = da
-		}
-	}
+// VideoEncoding 描述 ffutils 为当前视频编码器生成的参数，不代表驱动最终采用的码控值。
+// VAAPI 的 PixFmt 为上传前格式。Since v1.8.0.
+type VideoEncoding struct {
+	Codec        VideoCodec
+	Device       string
+	Filter       string
+	PixFmt       string
+	VideoBitrate string
+	CRF          int
+	Preset       Preset
+}
 
-	args := prep.inputArgs()
-
-	// seek 段：放在 -i 前为快速 seek（关键帧定位，转码时再精确解码）
-	if o.TrimStart > 0 {
-		args = append(args, "-ss", fmt.Sprintf("%.3f", o.TrimStart))
+// videoEncoding 是预览、实际执行和预检共用的参数选择逻辑。
+func (o TranscodeOptions) videoEncoding(output string) VideoEncoding {
+	codec := o.VideoCodec
+	if codec == "" {
+		v, _ := defaultCodecFor(output)
+		codec = VideoCodec(v)
 	}
-	args = append(args, "-i", input)
-	if o.TrimStart > 0 && o.TrimEnd > o.TrimStart {
-		args = append(args, "-t", fmt.Sprintf("%.3f", o.TrimEnd-o.TrimStart))
-	} else if o.TrimEnd > 0 && o.TrimStart <= 0 {
-		args = append(args, "-t", fmt.Sprintf("%.3f", o.TrimEnd))
+	v := VideoEncoding{Codec: codec}
+	if codec == VideoCopy {
+		return v
 	}
-
-	// 视频滤镜：缩放 / 帧率
+	prep := prepareEncoder(codec, o.VAAPIDevice)
+	v.Device = prep.device
 	var vf []string
 	if o.Width > 0 && o.Height > 0 {
 		vf = append(vf, fmt.Sprintf("scale=%d:%d", o.Width, o.Height))
@@ -108,32 +107,61 @@ func (o TranscodeOptions) transcodeArgs(input, output string, prep encoderPrep) 
 	if o.Fps > 0 {
 		vf = append(vf, fmt.Sprintf("fps=%.3f", o.Fps))
 	}
-	if filter := prep.finishFilter(strings.Join(vf, ",")); filter != "" && vcodec != "copy" {
-		args = append(args, "-vf", filter)
+	v.Filter = prep.finishFilter(strings.Join(vf, ","))
+	v.PixFmt = orDefault(o.PixFmt, "yuv420p")
+	if codec.isVAAPI() {
+		v.PixFmt = "nv12"
 	}
-
-	// 视频编码段
-	if vcodec == "copy" {
-		args = append(args, "-c:v", "copy")
-	} else {
-		args = append(args, "-c:v", vcodec)
-		if vcodec == "libx264" || vcodec == "libx265" {
-			args = append(args, "-preset", orDefault(string(o.Preset), string(PresetMedium)))
-			if o.CRF > 0 {
-				args = append(args, "-crf", itoa(o.CRF))
-			} else if o.VideoBitrate != "" {
-				args = append(args, "-b:v", o.VideoBitrate)
-			}
-		} else if o.VideoBitrate != "" {
-			args = append(args, "-b:v", o.VideoBitrate)
-		}
-		// webm/mkv 等封装要求，同时保证兼容各播放器
-		if !o.VideoCodec.isVAAPI() {
-			args = append(args, "-pix_fmt", "yuv420p")
+	v.VideoBitrate = o.VideoBitrate
+	if codec == VideoH264 || codec == VideoH265 {
+		v.Preset = Preset(orDefault(string(o.Preset), string(PresetMedium)))
+		if o.CRF > 0 {
+			v.CRF = o.CRF
+			v.VideoBitrate = ""
 		}
 	}
+	return v
+}
 
-	// 音频段
+func (v VideoEncoding) videoArgs() []string {
+	var args []string
+	if v.Filter != "" {
+		args = append(args, "-vf", v.Filter)
+	}
+	args = append(args, "-c:v", string(v.Codec))
+	if v.Preset != "" {
+		args = append(args, "-preset", string(v.Preset))
+	}
+	if v.CRF > 0 {
+		args = append(args, "-crf", itoa(v.CRF))
+	}
+	if v.VideoBitrate != "" {
+		args = append(args, "-b:v", v.VideoBitrate)
+	}
+	if v.PixFmt != "" && !v.Codec.isVAAPI() {
+		args = append(args, "-pix_fmt", v.PixFmt)
+	}
+	return args
+}
+
+func (o TranscodeOptions) inputArgs(input string, v VideoEncoding) []string {
+	args := encoderPrep{device: v.Device}.inputArgs()
+	if o.TrimStart > 0 {
+		args = append(args, "-ss", fmt.Sprintf("%.3f", o.TrimStart))
+	}
+	args = append(args, "-i", input)
+	if duration := o.TrimEnd - max(0, o.TrimStart); duration > 0 {
+		args = append(args, "-t", fmt.Sprintf("%.3f", duration))
+	}
+	return args
+}
+
+func (o TranscodeOptions) transcodeArgs(input, output string, v VideoEncoding) []string {
+	args := append(o.inputArgs(input, v), v.videoArgs()...)
+	acodec := string(o.AudioCodec)
+	if acodec == "" {
+		_, acodec = defaultCodecFor(output)
+	}
 	switch {
 	case o.Mute:
 		args = append(args, "-an")
@@ -145,37 +173,34 @@ func (o TranscodeOptions) transcodeArgs(input, output string, prep encoderPrep) 
 			args = append(args, "-b:a", o.AudioBitrate)
 		}
 	}
-
 	args = append(args, o.ExtraArgs...)
-	args = append(args, "-y")
-	return args
+	return append(args, "-y", output)
 }
 
-// Transcode 转码/转格式：支持换编码器、改分辨率、改帧率、裁剪时间范围、
-// 换封装格式（由输出扩展名决定）等。最通用的单个输入 -> 单个输出方法。
-// 设置 opts.OnProgress 可获取转码进度。
+// Transcode 转码/转格式，按输出扩展名推断封装和默认编码器。设置 OnProgress 获取进度。
 // 自 v1.7.0 起 VAAPI 自动初始化设备并在软件滤镜后上传 NV12 帧。
+// 自 v1.8.0 起可指定 PixFmt；失败时可用 errors.As 取得 *EncodeError。库不自动重试。
 func (f *FFmpeg) Transcode(input string, opts TranscodeOptions, output string) error {
-	prep := prepareEncoder(opts.VideoCodec, opts.VAAPIDevice)
-	if err := prep.validate(f.Dir, "", opts.ExtraArgs); err != nil {
-		return err
+	v := opts.videoEncoding(output)
+	if err := (encoderPrep{device: v.Device}).validate(f.Dir, opts.PixFmt, opts.ExtraArgs); err != nil {
+		return encodeFailure(v.Codec, "", err, OutputUntouched, "", "")
 	}
-	args := opts.transcodeArgs(input, output, prep)
-	args = append(args, output)
-	if opts.OnProgress == nil {
-		_, err := f.run(f.ffmpegBin(), args)
-		return err
-	}
-	// 进度百分比需要总时长（裁剪时用裁剪后的时长）
+	args := opts.transcodeArgs(input, output, v)
 	total := 0.0
-	if info, err := f.Probe(input); err == nil {
-		total = info.Duration - opts.TrimStart
-		if opts.TrimEnd > opts.TrimStart {
-			total = opts.TrimEnd - opts.TrimStart
+	if opts.OnProgress != nil {
+		if info, err := f.Probe(input); err == nil {
+			total = info.Duration - opts.TrimStart
+			if opts.TrimEnd > opts.TrimStart {
+				total = opts.TrimEnd - opts.TrimStart
+			}
 		}
 	}
-	_, err := f.runProgress(args, total, opts.OnProgress)
-	return err
+	snapshot := f.snapshotOutput(output)
+	log, err := f.runProgress(args, total, opts.OnProgress)
+	if err == nil {
+		return nil
+	}
+	return encodeFailure(v.Codec, log, err, snapshot.after(), input, output)
 }
 
 // Remux 仅更换封装格式（如 mp4 -> mkv），音视频流均不重编码，速度极快。
@@ -367,7 +392,6 @@ func orDefaultInt(v, def int) int {
 // OnProgress，还会附加 -nostats -progress pipe:1，预览串中不含这两项。
 // 自 v1.7.0 起包含 VAAPI 设备和上传参数，预览不检查设备是否存在。
 func (f *FFmpeg) TranscodeCommand(input string, opts TranscodeOptions, output string) string {
-	args := opts.transcodeArgs(input, output, prepareEncoder(opts.VideoCodec, opts.VAAPIDevice))
-	args = append(args, output)
+	args := opts.transcodeArgs(input, output, opts.videoEncoding(output))
 	return strings.Join(args, " ")
 }

@@ -41,13 +41,14 @@ NVENC、QSV、Windows AMF、Linux VAAPI 均试两种格式，含 `VideoQSV26`、
 预览不检查设备，实际运行前会检查节点。节点打开失败可用 `errors.Is(err, ffutils.ErrVAAPIDevice)`
 判断，并用 `os.ErrNotExist`、`os.ErrPermission` 细分。
 
-软件滤镜之后自动执行 `format=nv12,hwupload`。VAAPI 下 `EncodeOptions.PixFmt` 留空或设为
+软件滤镜之后自动执行 `format=nv12,hwupload`。VAAPI 下 `EncodeOptions.PixFmt` 与 `TranscodeOptions.PixFmt` 留空或设为
 `nv12`。其他视频重编码操作、冲突像素格式及通过 ExtraArgs 重复指定设备或视频滤镜时
 返回 `ErrVAAPIUnsupported`。仅替换音轨的 ReplaceAudio 仍直接复制视频。
 
 | API | 说明 |
 |---|---|
 | `Transcode(input, opts, output)` | 通用转码（`TranscodeOptions`：编码器/分辨率/帧率/裁剪…，格式由扩展名决定） |
+| `PreflightTranscode(input, opts, output, check PreflightOptions) (PreflightResult, error)` | 按正式参数试编码视频短片，不写目标、不自动重试。Since v1.8.0. |
 | `TranscodeCommand(input, opts, output)` | 同 Transcode 的命令预览，不执行进程 |
 | `Remux(input, output)` | 仅换封装（流拷贝，秒级） |
 | `Trim(input, start, end, output)` | 截片段（流拷贝，关键帧对齐） |
@@ -58,6 +59,50 @@ NVENC、QSV、Windows AMF、Linux VAAPI 均试两种格式，含 `VideoQSV26`、
 | `SpeedOpts(input, speed, p, output, enc)` | 变速完整版：区间 + 输出宽度/帧率（`PlayOptions`，Since v1.0.0） |
 | `ToGIF(input, start, end, w, fps, out)` | 转 GIF（调色板两步法，固定质量参数） |
 | `ToGIFWith(input, start, end, GIFOptions, out)` | 完整质量参数版 GIF：宽度/帧率/颜色数/抖动算法/bayer 尺度（Since v1.0.0） |
+
+### 编码预检与失败处理
+
+自 v1.8.0 起，可对同一文件的多个候选分别预检。下面的两个调用相互独立，应用根据结果决定走哪条路径。
+
+```go
+ff := ffutils.New()
+ff.Timeout = 15 * time.Second
+o := ffutils.TranscodeOptions{Width: 1280, Fps: 25, VideoBitrate: "2M"}
+check := ffutils.PreflightOptions{SampleSeconds: 0.5}
+o.VideoCodec = ffutils.VideoNVENC
+hw, hwErr := ff.PreflightTranscode("in.mp4", o, "out.mp4", check)
+o.VideoCodec = ffutils.VideoH264
+sw, swErr := ff.PreflightTranscode("in.mp4", o, "out.mp4", check)
+fmt.Println(hw.Frames, hwErr, sw.Frames, swErr)
+```
+
+- 有输入时从 `TrimStart` 取短样本，默认 1 秒，受 `TrimEnd` 限制。空输入时须提供正的
+  `Width`、`Height`、`Fps`，使用 `lavfi/testsrc`。两种方式都需要 `null` 封装和
+  `-progress`，不调用 `OnProgress`。设置 `FFmpeg.Timeout` 可限制命令耗时。
+- 只有返回 nil 错误且 `Frames > 0` 才通过。结果的 `VideoEncoding` 列出实际生成的编码器、
+  设备、视频滤镜、像素格式和码控参数。`Ignored` 列出被忽略的非零字段。`Unverified` 标注
+  音频、封装、目标写入、完整时长和性能。合成源也不验证真实输入。试编码不接收
+  `ExtraArgs`，以免引入其他输出，亦不支持 `VideoCopy`。
+- `VideoBitrate` 传给视频编码器，只有 libx264/libx265 应用 `CRF` 和 `Preset`，
+  且正 CRF 优先于码率。不将 CRF 转换为硬编质量档，不保证码率精度。`PixFmt` 默认
+  yuv420p，VAAPI 上传格式为 nv12。FFmpeg 协商默认格式时，`FallbackPixFmt` 报告替代值
+  （如 QSV 的 nv12）。显式指定的格式被替换时，预检返回 `ErrEncodingUnsupported`。
+
+预检和正式 `Transcode` 失败均可用 `var e *ffutils.EncodeError` 配合 `errors.As(err, &e)` 读取详情。
+普通执行与进度回调模式共用以下约定。FFmpeg 不同构建的诊断可能不同，`e.Diagnostic` 仅用于排查，
+调用端不要匹配错误文本。
+
+| 判断 | 含义 |
+|---|---|
+| `errors.Is(err, ErrEncodingUnsupported)` | 明确缺编、缺依赖或选项组合不支持。用 `e.Reason` 区分 `ProbeEncoderMissing`、`ProbeDependencyMissing` 和 `ProbeUnsupported` |
+| `errors.Is(err, ErrPreflightUnverified)` | 命令成功退出，但没有完整的正帧数报告。不能判为通过 |
+| `errors.Is(err, ErrDeviceInit)` / `errors.Is(err, ErrEncoderInit)` | 设备初始化或视频编码器选择、初始化失败。可能与缺编等原因同时成立，不能单独作为回退条件 |
+| `e.Stage`（`EncodeStage`） | `StageOptions`、`StageStart`、`StageDeviceInit`、`StageEncoderInit`、`StageInput`、`StageFilter`、`StageWrite`、`StageCanceled`、`StageTimeout` 或 `StageUnknown` |
+| `e.Output`（`OutputState`） | `OutputUntouched` 确认本次未写入目标，`OutputTouched` 观察到文件变化，`OutputUnknown` 未确认。文件没有可见变化也不能证明未写入 |
+
+**仅当所选硬编明确在设备或视频编码器初始化阶段失败、目标确认未受影响、同格式软编预检通过时，应用才可考虑回退。**
+取消、输入损坏、滤镜或写入失败、超时、未知阶段均应停止。正式转码使用 `-y`，首帧前也可能截断文件。
+需要保护已有成片时，每次尝试写独立临时文件，成功后再替换目标。库不自动切换编码器。
 
 ## 剪辑/合成
 

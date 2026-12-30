@@ -2,12 +2,12 @@ package ffutils
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // Progress 转码进度快照。Percent 仅在已知总时长时有效（否则恒为 0）。
@@ -26,6 +26,8 @@ type Progress struct {
 // 实现方不应在其中做耗时操作。返回 error 会终止并取消编码。
 type ProgressFunc func(p Progress) error
 
+var errProgressCanceled = errors.New("进度回调取消编码")
+
 // runProgress 与 run 类似，但额外传 -progress pipe:1 以获得机器可读的
 // 进度行（key=value，每秒一行），解析后回调 onProgress。
 // totalSec>0 时计算 Percent；onProgress 返回错误会杀掉进程并以该错误返回。
@@ -34,7 +36,9 @@ func (f *FFmpeg) runProgress(args []string, totalSec float64, onProgress Progres
 		return f.run(f.ffmpegBin(), args)
 	}
 	full := append([]string{"-nostats", "-progress", "pipe:1"}, args...)
-	cmd := exec.Command(f.ffmpegBin(), full...)
+	ctx, cancel := f.commandContext()
+	defer cancel()
+	cmd := exec.CommandContext(ctx, f.ffmpegBin(), full...)
 	if f.Dir != "" {
 		cmd.Dir = f.Dir
 	}
@@ -49,16 +53,6 @@ func (f *FFmpeg) runProgress(args []string, totalSec float64, onProgress Progres
 	}
 	if err := cmd.Start(); err != nil {
 		return "", err
-	}
-
-	var timer *time.Timer
-	var timedOut bool
-	if f.Timeout > 0 {
-		timer = time.AfterFunc(f.Timeout, func() {
-			timedOut = true
-			_ = cmd.Process.Kill()
-		})
-		defer timer.Stop()
 	}
 
 	// 进度行是 "key=value" 文本，以 progress=begin/continue/end 作为每块结尾
@@ -102,14 +96,14 @@ func (f *FFmpeg) runProgress(args []string, totalSec float64, onProgress Progres
 	}()
 
 	errOut, _ := io.ReadAll(stderr)
-	waitErr := cmd.Wait()
 	cbErr := <-parseErr
+	waitErr := cmd.Wait()
 	if cbErr != nil {
-		return string(errOut), fmt.Errorf("进度回调取消编码: %w", cbErr)
+		return string(errOut), fmt.Errorf("%w: %w", errProgressCanceled, cbErr)
 	}
 	if waitErr != nil {
-		if timedOut {
-			return string(errOut), fmt.Errorf("ffmpeg 执行超时(%s): %w", f.Timeout, waitErr)
+		if ctx.Err() != nil {
+			return string(errOut), fmt.Errorf("ffmpeg 执行超时(%s): %w: %w", f.Timeout, ctx.Err(), waitErr)
 		}
 		return string(errOut), fmt.Errorf("ffmpeg 执行失败: %w\n%s", waitErr, tailLines(string(errOut), 15))
 	}
