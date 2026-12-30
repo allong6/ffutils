@@ -129,6 +129,7 @@ ok, err := ff.HasFilter("nnedi") // 仅 err == nil 时 ok 才表示是否编入
 | `ToHLS(input, segSeconds, output)` | 切 HLS（m3u8 + ts） |
 | `FromHLS(source, output)` | 合成 HLS → 单文件 |
 | `DetectHardwareEncoders()` | 硬件编码探测：Windows NVENC/QSV/AMF，Linux NVENC/QSV/VAAPI（无 GPU 时自动跳过 VAAPI），试编码验证可用性 |
+| `DetectHardwareEncodersDetailed(HardwareProbeOptions{})` | 逐编码器、格式和 VAAPI 节点报告状态与原因，支持部分结果和超时，详见 [API](docs/API.md#探测) |
 
 ### 其他
 

@@ -16,6 +16,11 @@ ffutils 的全部功能更新、方法变更与废弃都记录在本文件，供
 - **滤镜查询（#8）**：新增 `HasFilter(name) (bool, error)` 与 `RefreshFilters() error`。
   裁剪引擎请用 `HasFilter("xfade")` 或 `HasFilter("nnedi")`，仅 false, nil 表示缺编。
   同路径替换后主动刷新。原有 `HasXfade` 版本判断和转场降级行为不变。
+- **硬编详细探测（#9）**：新增 `DetectHardwareEncodersDetailed(HardwareProbeOptions{})`，
+  按格式、编码器和 Linux VAAPI 节点给出状态、原因与诊断，保留部分结果，支持限时重试。
+  旧接口候选不变，空列表仅表示没有通过项。需要区分异常与不可用时请读取新接口的
+  `report.Results`，即使全局 error 非空。
+- **HEVC 候选（#9）**：新增 `VideoQSV26`、`VideoAMF26`，详细探测和 Windows 裁剪构建白名单同步补齐。
 
 ## v1.6.0（2026-10-26）
 

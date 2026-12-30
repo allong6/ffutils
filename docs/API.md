@@ -21,6 +21,17 @@
 | `Probe(path) (*ProbeResult, error)` | 一次 ffprobe 拿全部信息：Duration / HasAudio / `Video`（`VideoStream`）/ `Audio`（`AudioStream`）宽高、编码器、帧率等 |
 | `DetectVolume(path) (VolumeStats, error)` | 平均/峰值音量（dB，`VolumeStats.MeanDb/MaxDb`），只解码音频轨，远快于转码 |
 | `DetectHardwareEncoders() []HardwareEncoder` | 硬件编码探测（试编码验证可用性；候选按平台区分：Windows NVENC/QSV/AMF，Linux NVENC/QSV + VAAPI H.264/HEVC，其他 NVENC/QSV；Since v1.6.0 平台化） |
+| `DetectHardwareEncodersDetailed(opts HardwareProbeOptions) (HardwareProbeReport, error)` | 逐项试编码，不缓存。默认单命令 5 秒、整轮 20 秒，分别由 CandidateTimeout、TotalTimeout 调整。Since v1.7.0. |
+
+即使返回了全局错误，也应读取 `report.Results` 中已完成的 `HardwareProbeResult`。
+按 `Codec`、`Format`（h264/hevc）和 `Device`（VAAPI 节点，其他为空）区分。
+NVENC、QSV、Windows AMF、Linux VAAPI 均试两种格式，含 `VideoQSV26`、`VideoAMF26`。
+
+- `Status`（`ProbeStatus`）：`ProbeAvailable` 仅表示本次短样本通过，`ProbeUnavailable`
+  表示明确缺编或无设备。`ProbeSkipped` 是未覆盖或预算耗尽，`ProbeFailed` 是探测异常。
+- `Reason`（`ProbeReason`）：成功时为空，否则区分 `ProbeEncoderMissing`、`ProbeNoDevice`、
+  `ProbePermissionDenied`、`ProbeDeviceBusy`、`ProbeToolStart`、`ProbeDependencyMissing`、
+  `ProbeTimeout`、`ProbeNotCovered`、`ProbeUnknown`。`Diagnostic` 仅供排查。
 
 ## 转码与格式
 

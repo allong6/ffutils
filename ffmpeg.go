@@ -1,6 +1,7 @@
 package ffutils
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -54,27 +55,21 @@ func (f *FFmpeg) CheckVersion(toolPath string) error {
 //   - Timeout 到点杀掉子进程并标注超时（避免僵尸 ffmpeg 卡死上层业务）；
 //   - 失败时只带输出末尾 15 行，完整日志对调用方通常是噪音。
 func (f *FFmpeg) run(name string, args []string) (string, error) {
-	cmd := exec.Command(name, args...)
+	ctx := context.Background()
+	if f.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, f.Timeout)
+		defer cancel()
+	}
+	cmd := exec.CommandContext(ctx, name, args...)
 	hideConsole(cmd)
 	if f.Dir != "" {
 		cmd.Dir = f.Dir
 	}
-	// AfterFunc + Kill：exec.Command 没有原生超时支持，用定时器兜底
-	var timer *time.Timer
-	var timedOut bool
-	if f.Timeout > 0 {
-		timer = time.AfterFunc(f.Timeout, func() {
-			timedOut = true
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-		})
-		defer timer.Stop()
-	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		if timedOut {
-			return string(out), fmt.Errorf("%s 执行超时(%s): %w", name, f.Timeout, err)
+		if ctx.Err() != nil {
+			return string(out), fmt.Errorf("%s 执行超时(%s): %w: %w", name, f.Timeout, ctx.Err(), err)
 		}
 		return string(out), fmt.Errorf("%s 执行失败: %w\n%s", name, err, tailLines(string(out), 15))
 	}

@@ -51,6 +51,9 @@ MSYSTEM=MINGW64 /f/msys64/usr/bin/bash.exe -lc '/f/workspace/ffutils/tools/build
 
 ## 验证记录
 
+- v1.7.0 白名单补入 `hevc_qsv`、`hevc_amf`，供详细硬编探测使用。已分发的旧引擎
+  可能报告缺编。根目录 manifest 仍代表上次全量验证的构建，更新需完成上述验证流程。
+
 - **2026-09-23(正式资产化复验)**:本目录脚本在全新 work/ 目录完整重建
   (manifest 快照即此构建,ffmpeg sha256 前缀 762a148c),test-all 全绿 +
   三矩阵 44+49+30=123 项全过。两次构建 hash 不一致(嵌入路径/PE 时间戳差异,

@@ -184,7 +184,9 @@ const (
 	VideoNVENC   VideoCodec = "h264_nvenc" // NVIDIA 硬件编码
 	VideoNVENC26 VideoCodec = "hevc_nvenc" // NVIDIA 硬件 H.265
 	VideoQSV     VideoCodec = "h264_qsv"   // Intel 核显硬件编码
+	VideoQSV26   VideoCodec = "hevc_qsv"   // Intel 核显硬件 H.265。Since v1.7.0.
 	VideoAMF     VideoCodec = "h264_amf"   // AMD 硬件编码
+	VideoAMF26   VideoCodec = "hevc_amf"   // AMD 硬件 H.265。Since v1.7.0.
 	VideoVAAPI   VideoCodec = "h264_vaapi" // VAAPI 硬件编码（Linux，AMD/Intel 开源驱动）。Since v1.6.0.
 	VideoVAAPI26 VideoCodec = "hevc_vaapi" // VAAPI 硬件 H.265（Linux）。Since v1.6.0.
 )

@@ -1,6 +1,8 @@
 package ffutils
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/png"
@@ -1248,6 +1250,113 @@ func TestRefreshFiltersRetry(t *testing.T) {
 	}
 }
 
+func TestHardwareProbeMixed(t *testing.T) {
+	const list = " V....D h264_nvenc NVENC\n V..... hevc_qsv QSV\n V....D h264_vaapi VAAPI\n V....D hevc_vaapi VAAPI\n"
+	nodes := func() ([]string, error) { return []string{"renderD128", "renderD129"}, nil }
+	run := func(args []string) (string, error) {
+		cmd := strings.Join(args, " ")
+		switch {
+		case strings.Contains(cmd, "-encoders"):
+			return list, nil
+		case strings.Contains(cmd, "renderD128"):
+			return "Permission denied", os.ErrPermission
+		case strings.Contains(cmd, "hevc_qsv"):
+			return "", context.DeadlineExceeded
+		case strings.Contains(cmd, "renderD129") && !strings.Contains(cmd, "format=nv12,hwupload"):
+			t.Fatal("VAAPI 必须上传硬件帧")
+		}
+		return "", nil
+	}
+	report, err := probeHardware("linux", nodes, run, time.Now().Add(time.Minute))
+	if err != nil || len(report.Results) != 10 {
+		t.Fatalf("混合探测: %+v %v", report, err)
+	}
+	for _, r := range report.Results {
+		status, reason := ProbeAvailable, ProbeReason("")
+		switch {
+		case r.Device == "renderD128":
+			status, reason = ProbeFailed, ProbePermissionDenied
+		case r.Codec == VideoQSV26:
+			status, reason = ProbeFailed, ProbeTimeout
+		case r.Codec == VideoQSV || r.Codec == VideoNVENC26:
+			status, reason = ProbeUnavailable, ProbeEncoderMissing
+		case r.Codec == VideoAMF || r.Codec == VideoAMF26:
+			status, reason = ProbeSkipped, ProbeNotCovered
+		}
+		if r.Status != status || r.Reason != reason || !strings.HasPrefix(string(r.Codec), r.Format+"_") {
+			t.Fatalf("意外结果: %+v", r)
+		}
+	}
+	if r := report.Results[9]; r.Device != "renderD129" || r.Codec != VideoVAAPI26 || r.Status != ProbeAvailable {
+		t.Fatalf("未返回成功节点: %+v", r)
+	}
+}
+
+func TestHardwareProbeFailures(t *testing.T) {
+	deadline := time.Now().Add(time.Minute)
+	softOnly := func(args []string) (string, error) {
+		if args[1] != "-encoders" {
+			t.Fatal("缺编时不应试编码")
+		}
+		return " V....D libx264 H.264", nil
+	}
+	report, err := probeHardware("windows", nil, softOnly, deadline)
+	if err != nil || len(report.Results) != 8 {
+		t.Fatalf("缺编: %+v %v", report, err)
+	}
+	for _, r := range report.Results[:6] {
+		if r.Status != ProbeUnavailable || r.Reason != ProbeEncoderMissing {
+			t.Fatal(r)
+		}
+	}
+	report, err = probeHardware("linux", func() ([]string, error) { return nil, os.ErrPermission }, func(args []string) (string, error) {
+		if args[1] == "-encoders" {
+			return " V....D h264_nvenc H264\n V....D h264_vaapi H264", nil
+		}
+		return "", nil
+	}, deadline)
+	if !errors.Is(err, os.ErrPermission) || report.Results[0].Status != ProbeAvailable || report.Results[6].Reason != ProbePermissionDenied {
+		t.Fatalf("设备枚举失败应保留成功项: %+v %v", report, err)
+	}
+	for log, want := range map[string]ProbeReason{
+		"Unknown input format: 'lavfi'":  ProbeDependencyMissing,
+		"No such filter: 'testsrc'":      ProbeDependencyMissing,
+		"Device or resource busy":        ProbeDeviceBusy,
+		"No NVENC capable devices found": ProbeNoDevice,
+		"Error while opening encoder":    ProbeUnknown,
+	} {
+		status, reason := probeFailure(log, errors.New("exit status 1"))
+		if reason != want || (status == ProbeUnavailable) != (want == ProbeNoDevice) {
+			t.Errorf("%s: %s %s", log, status, reason)
+		}
+	}
+}
+
+func TestDetectHardwareEncodersDetailed(t *testing.T) {
+	ff := testFF(t)
+	bin := ff.FFmpegPath
+	ff.FFmpegPath = filepath.Join(t.TempDir(), "missing")
+	report, err := ff.DetectHardwareEncodersDetailed(HardwareProbeOptions{})
+	if err == nil || len(report.Results) == 0 || report.Results[0].Reason != ProbeToolStart {
+		t.Fatalf("工具缺失: %+v %v", report, err)
+	}
+	ff.FFmpegPath = bin
+	report, err = ff.DetectHardwareEncodersDetailed(HardwareProbeOptions{TotalTimeout: time.Nanosecond})
+	if !errors.Is(err, context.DeadlineExceeded) || report.Results[0].Reason != ProbeTimeout {
+		t.Fatalf("总超时: %+v %v", report, err)
+	}
+	report, err = ff.DetectHardwareEncodersDetailed(HardwareProbeOptions{})
+	if err != nil || len(report.Results) < 8 {
+		t.Fatalf("重试失败: %+v %v", report, err)
+	}
+	for _, r := range report.Results {
+		t.Logf("%s %s %s %s", r.Codec, r.Device, r.Status, r.Reason)
+		if r.Status != ProbeAvailable && r.Reason == "" {
+			t.Fatalf("缺少原因: %+v", r)
+		}
+	}
+}
+
 func TestDetectHardwareEncoders(t *testing.T) {
 	ff := testFF(t)
 	got := ff.DetectHardwareEncoders()
@@ -1263,7 +1372,7 @@ func TestDetectHardwareEncoders(t *testing.T) {
 		t.Logf("可用硬件编码器: %s (%s)", h.Codec, h.Label)
 	}
 	if len(got) == 0 {
-		t.Log("本机无可用硬件编码器（仅软编码）")
+		t.Log("本次没有通过试编码的候选")
 	}
 }
 

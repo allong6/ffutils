@@ -56,6 +56,7 @@ vfilter.go      ApplyVideoFilters（组合滤镜链）/FitOptions
 stream.go       FrameWriter（持续推帧编码器）/Watermark
 progress.go     -progress pipe:1 解析 → ProgressFunc 回调
 hwaccel.go      DetectHardwareEncoders
+hwprobe.go      DetectHardwareEncodersDetailed（编码器枚举、节点探测、限时试编码和原因分类）
 capability.go   HasFilter / RefreshFilters（按实例缓存编译能力，失败可重试）
 version.go      ffmpeg 版本探测与能力标志（HasXfade/HasAmixNormalize）
 exec_windows.go / exec_other.go  Windows 隐藏子进程控制台窗口

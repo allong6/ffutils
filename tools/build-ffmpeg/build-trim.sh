@@ -83,7 +83,7 @@ CONFIGURE_ARGS=(
   --enable-libvpl --enable-amf --enable-ffnvcodec --enable-nvenc
   --enable-libass --enable-gnutls
   --disable-encoders
-  --enable-encoder=libx264,libx265,libvpx_vp8,libvpx_vp9,libtheora,gif,prores_ks,png,mjpeg,bmp,wrapped_avframe,h264_nvenc,hevc_nvenc,h264_qsv,h264_amf,aac,libmp3lame,libopus,libvorbis,ac3,flac,pcm_s16le
+  --enable-encoder=libx264,libx265,libvpx_vp8,libvpx_vp9,libtheora,gif,prores_ks,png,mjpeg,bmp,wrapped_avframe,h264_nvenc,hevc_nvenc,h264_qsv,hevc_qsv,h264_amf,hevc_amf,aac,libmp3lame,libopus,libvorbis,ac3,flac,pcm_s16le
   --disable-muxers
   --enable-muxer=mp4,mov,ipod,matroska,webm,ogg,mp3,adts,wav,flac,ac3,gif,avi,mpegts,image2,image2pipe,null,pcm_s16le,hls,segment
 )
