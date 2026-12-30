@@ -13,7 +13,9 @@ ffutils 的全部功能更新、方法变更与废弃都记录在本文件，供
 
 ## Unreleased
 
-（暂无——下一次功能更新写在这里，发版时更名为版本号 + 日期。）
+- **滤镜查询（#8）**：新增 `HasFilter(name) (bool, error)` 与 `RefreshFilters() error`。
+  裁剪引擎请用 `HasFilter("xfade")` 或 `HasFilter("nnedi")`，仅 false, nil 表示缺编。
+  同路径替换后主动刷新。原有 `HasXfade` 版本判断和转场降级行为不变。
 
 ## v1.6.0（2026-10-26）
 

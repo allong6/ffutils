@@ -25,6 +25,9 @@ type FFmpeg struct {
 	verMajor int
 	verMinor int
 	verOK    bool
+
+	filterMu sync.Mutex
+	filters  *filterList
 }
 
 // New 返回使用环境变量中 ffmpeg/ffprobe 的实例。

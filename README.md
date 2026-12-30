@@ -43,6 +43,8 @@ go test ./...
 ```go
 ff := ffutils.New()
 info, _ := ff.Probe("in.mp4") // Duration, HasAudio, Video.Width, Audio.Codec ...
+ok, err := ff.HasFilter("nnedi") // 仅 err == nil 时 ok 才表示是否编入
+// 同路径替换引擎后调用 ff.RefreshFilters() 重新枚举
 ```
 
 ### 转码/格式

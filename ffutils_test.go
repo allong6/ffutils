@@ -1213,6 +1213,41 @@ func TestToGIFDither(t *testing.T) {
 	}
 }
 
+func TestHasFilter(t *testing.T) {
+	ff := testFF(t)
+	for name, want := range map[string]bool{"scale": true, "xfade": true, "xfad": false, "missing_filter": false} {
+		if got, err := ff.HasFilter(name); err != nil || got != want {
+			t.Fatalf("%s: got %v, %v", name, got, err)
+		}
+	}
+	first := ff.filters
+	if _, err := ff.HasFilter("scale"); err != nil || ff.filters != first {
+		t.Fatal("应复用实例缓存")
+	}
+	if err := ff.RefreshFilters(); err != nil || ff.filters == first {
+		t.Fatalf("刷新失败: %v", err)
+	}
+}
+
+func TestRefreshFiltersRetry(t *testing.T) {
+	ff := testFF(t)
+	if err := ff.RefreshFilters(); err != nil {
+		t.Fatal(err)
+	}
+	bin := ff.FFmpegPath
+	ff.FFmpegPath = filepath.Join(t.TempDir(), "missing")
+	if ok, err := ff.HasFilter("scale"); ok || err == nil {
+		t.Fatal("换路径后不能沿用旧缓存")
+	}
+	if err := ff.RefreshFilters(); err == nil || ff.filters != nil {
+		t.Fatal("不能缓存失败结果")
+	}
+	ff.FFmpegPath = bin
+	if ok, err := ff.HasFilter("scale"); !ok || err != nil {
+		t.Fatalf("重试失败: %v", err)
+	}
+}
+
 func TestDetectHardwareEncoders(t *testing.T) {
 	ff := testFF(t)
 	got := ff.DetectHardwareEncoders()
