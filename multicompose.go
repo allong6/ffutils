@@ -598,6 +598,7 @@ func (f *FFmpeg) buildMultiCompose(plan *chainPlan, opts MultiComposeOptions) er
 		args = append(args, "-an")
 	}
 	plan.args = args
+	plan.noAudio = audioMap == nil
 	plan.duration = totalDur
 	plan.unverified = append(plan.unverified, "later_segments", "transition_coverage", "overlay_timing")
 	return nil

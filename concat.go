@@ -15,6 +15,9 @@ func (f *FFmpeg) Concat(paths []string, output string, enc EncodeOptions) error 
 	if enc.VideoCodec.isVAAPI() {
 		return ErrVAAPIUnsupported
 	}
+	if enc.VideoCodec == VideoCopy && enc.AudioBitrate != "" {
+		return beforeRun(VideoCopy, StageOptions, fmt.Errorf("%w: Concat 整流复制无法指定 AudioBitrate", ErrEncodingUnsupported))
+	}
 	if err := enc.validateRates(); err != nil {
 		return beforeRun(enc.videoCodec(), StageOptions, err)
 	}

@@ -129,6 +129,32 @@ return ff.SpeedOpts(src, 1.5, p, dst, enc)
 - `EncodeOptions.OnProgress` 用于正式执行。返回错误后中止，`errors.Is` 可匹配回调原始错误。
   无总时长时 `Percent` 为 0。`FrameWriter` 不支持该回调，使用 `Abort` 取消。
 
+#### 处理链音频码率
+
+自 v1.10.0 起，`EncodeOptions.AudioBitrate` 用于设置音频目标码率。按体积变速时可这样分配预算。
+
+```go
+enc := ffutils.EncodeOptions{VideoBitrate: "700k", AudioBitrate: "96k"}
+p := ffutils.PlayOptions{End: 2}
+check := ffutils.PreflightOptions{SampleSeconds: 0.5}
+r, err := ff.PreflightSpeedOpts(src, 2, p, dst, enc, check)
+if err != nil {
+    return err
+}
+if r.Frames <= 0 {
+    return ffutils.ErrPreflightUnverified
+}
+return ff.SpeedOpts(src, 2, p, dst, enc)
+```
+
+倒放使用 `PreflightReverseOpts(src, p, dst, enc, check)` 和 `ReverseOpts(src, p, dst, enc)`。
+请移除原先 `ExtraArgs` 中的 `-b:a` 及其值。软件编码按视频码率分配预算时，`CRF` 应留零。
+
+- 留空由编码器决定。非空时接受十进制数字，可带小数及 `k`、`K`、`M`、`G` 后缀，后缀追加 `i` 表示按 1024 进位。换算后范围为 1 至 2147483647 bps。实际可用范围由编码器、采样率和声道数决定。
+- 支持默认 AAC、`AudioAAC`、`AudioMP3`、`AudioOpus`、`AudioVorbis`、`AudioAC3`。指定码率时，`AudioCopy`、PCM、FLAC、其他自定义编码器和 `Concat` 的整流复制模式均返回 `ErrEncodingUnsupported`。非法值与不支持的组合在探测输入前检查，错误阶段为 `StageOptions`，目标状态为 `OutputUntouched`。
+- 处理链按实际音轨映射传入 `-b:a`。无声变速、无声倒放或合成时未选取音轨，预检会将有效的 `AudioBitrate` 列入 `Ignored`。转场补出的静音轨也需要编码。只有音频码率参数本身不会生成音轨。
+- 试编码仍以视频帧为通过依据。音频编码器可以调整码率，短样本通过无法保证最终文件体积、实际平均码率或整段音质。`PreflightTranscode` 仍仅验证视频。
+
 #### 码率与硬件能力
 
 `TranscodeOptions` 和 `EncodeOptions` 均支持以下字段。`MaxRate` 与 `BufSize` 须成对传入，

@@ -212,6 +212,13 @@ func diagnoseEncoding(codec VideoCodec, log, inputPath, outputPath string) (Enco
 	if name != "" && contains("unknown encoder '"+name+"'", "encoder '"+name+"' not found") {
 		return StageEncoderInit, ProbeEncoderMissing
 	}
+	// 音频依赖缺失不能触发视频硬编回退。
+	if contains("unknown encoder '", "encoder not found") {
+		return StageOptions, ProbeDependencyMissing
+	}
+	if contains("the bit rate ") && contains("is unsupported") {
+		return StageOptions, ProbeUnsupported
+	}
 	if contains("error opening output files: no such file or directory", "error opening output files: is a directory",
 		"error opening output files: read-only file system", "error opening output files: input/output error") {
 		return StageWrite, ""

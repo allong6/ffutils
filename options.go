@@ -2,7 +2,9 @@ package ffutils
 
 import (
 	"fmt"
+	"math"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -24,6 +26,9 @@ type EncodeOptions struct {
 	AudioCodec AudioCodec
 	// AudioRate 音频采样率，默认 44100
 	AudioRate int
+	// AudioBitrate 目标音频码率，如 "96k"。空值由编码器决定，无音轨时不生成音轨。
+	// 支持 AAC、MP3、Opus、Vorbis、AC3，不适用于流复制或无损编码。Since v1.10.0.
+	AudioBitrate string
 	// CRF 恒定质量，0 表示不指定
 	CRF int
 	// VideoBitrate、MaxRate、BufSize 与 TranscodeOptions 同义。Since v1.9.0.
@@ -67,11 +72,16 @@ func (o EncodeOptions) outputArgs() []string {
 	return append(append(o.codecArgs(), o.ExtraArgs...), "-y")
 }
 func (o EncodeOptions) codecArgs() []string {
-	args := o.videoEncoding().videoArgs()
+	return o.appendAudioArgs(o.videoEncoding().videoArgs())
+}
+
+func (o EncodeOptions) appendAudioArgs(args []string) []string {
 	if o.AudioCodec == AudioCopy {
-		args = append(args, "-c:a", "copy")
-	} else {
-		args = append(args, "-c:a", orDefault(string(o.AudioCodec), string(AudioAAC)), "-ar", itoa(o.audioRate()))
+		return append(args, "-c:a", "copy")
+	}
+	args = append(args, "-c:a", orDefault(string(o.AudioCodec), string(AudioAAC)), "-ar", itoa(o.audioRate()))
+	if o.AudioBitrate != "" {
+		args = append(args, "-b:a", o.AudioBitrate)
 	}
 	return args
 }
@@ -168,5 +178,40 @@ func (v VideoEncoding) rcOption() (string, string) {
 }
 
 func (o EncodeOptions) validateRates() error {
+	if o.AudioBitrate != "" {
+		switch o.AudioCodec {
+		case "", AudioAAC, AudioMP3, AudioOpus, AudioVorbis, AudioAC3:
+		default:
+			return fmt.Errorf("%w: %s 不支持指定 AudioBitrate", ErrEncodingUnsupported, o.AudioCodec)
+		}
+		if !validAudioBitrate(o.AudioBitrate) {
+			return fmt.Errorf("%w: AudioBitrate 必须是正码率，例如 96000 或 96k", ErrEncodingUnsupported)
+		}
+	}
 	return validateRates(o.videoCodec(), o.MaxRate, o.BufSize, o.VideoBitrate, o.RateControl)
+}
+
+func validAudioBitrate(rate string) bool {
+	if !ratePattern.MatchString(rate) {
+		return false
+	}
+	number := strings.TrimRight(rate, "kKMGi")
+	value, err := strconv.ParseFloat(number, 64)
+	if err != nil {
+		return false
+	}
+	// FFmpeg 以 bps 接收码率。避免小数下溢到默认值或超出音频编码器的整数范围。
+	base := 1000.0
+	if strings.HasSuffix(rate, "i") {
+		base = 1024
+	}
+	switch rate[len(number):] {
+	case "k", "K", "ki", "Ki":
+		value *= base
+	case "M", "Mi":
+		value *= base * base
+	case "G", "Gi":
+		value *= base * base * base
+	}
+	return value >= 1 && value <= math.MaxInt32
 }

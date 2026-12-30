@@ -246,7 +246,8 @@ func (f *FFmpeg) Mute(input, output string) error {
 // 静音填充到视频结尾（成片时长以视频为准——曾用 -shortest 把成片截到
 // 配乐长度，配乐 8s + 视频 18s 产出 8s 成片）。
 func (f *FFmpeg) ReplaceAudio(video, audio string, loopAudio bool, output string, enc EncodeOptions) error {
-	if err := validateRates(VideoCopy, enc.MaxRate, enc.BufSize, enc.VideoBitrate, enc.RateControl); err != nil {
+	enc.VideoCodec = VideoCopy
+	if err := enc.validateRates(); err != nil {
 		return beforeRun(VideoCopy, StageOptions, err)
 	}
 	info, err := f.videoInput(video, VideoCopy)
@@ -268,9 +269,8 @@ func (f *FFmpeg) ReplaceAudio(video, audio string, loopAudio bool, output string
 		audioPad = "apad" // 配乐播完后静音到视频结尾
 	}
 	args = append(args, "-filter_complex", "[1:a]"+orDefault(audioPad, "anull")+"[a]",
-		"-map", "0:v", "-map", "[a]",
-		"-c:v", "copy", "-c:a", orDefault(string(enc.AudioCodec), string(AudioAAC)),
-		"-ar", itoa(enc.audioRate()))
+		"-map", "0:v", "-map", "[a]", "-c:v", "copy")
+	args = enc.appendAudioArgs(args)
 	// 两种模式都必须显式截到视频时长：-shortest 对 filter 侧无限流
 	// （loop/apad）的停机行为随版本不同（8.x 不再触发），不能依赖
 	args = append(args, "-t", fmt.Sprintf("%.3f", duration), "-y", output)

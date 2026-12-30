@@ -436,6 +436,13 @@ func (f *FFmpeg) buildApplyVideoFilters(plan *chainPlan, input string, chain Vid
 		args = append(args, "-af", chain.audioFade)
 	}
 	plan.args = args
+	if enc.AudioBitrate != "" {
+		info, err := probeOnce()
+		if err != nil {
+			return err
+		}
+		plan.noAudio = !info.HasAudio
+	}
 	if probed != nil {
 		plan.duration = probed.Duration
 	}

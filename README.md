@@ -72,6 +72,9 @@ ok, err := ff.HasFilter("nnedi") // 仅 err == nil 时 ok 才表示是否编入
 返回 `PreflightResult` 和错误。检查 `Verified`、`Unverified`、`Ignored` 及
 `TestedRateControl`，确认本次实际验证的范围。预检不写目标，不允许 `ExtraArgs` 和视频流复制。
 
+自 v1.10.0 起，变速、倒放等处理链可用 `EncodeOptions{VideoBitrate: "700k", AudioBitrate: "96k"}`
+分别指定视频和音频的目标码率。无音轨时预检在 `Ignored` 中报告 `AudioBitrate`。详见 [处理链音频码率](docs/API.md#处理链音频码率)。
+
 `TranscodeOptions` 和 `EncodeOptions` 均支持 `VideoBitrate`、`MaxRate`、`BufSize`
 及可选硬编 `RateControl`。例如限制码率可用 `MaxRate: "4M", BufSize: "8M"`。
 普通单文件任务在成功后才替换目标。失败时通过 `errors.As` 检查 `*EncodeError`，

@@ -4153,7 +4153,7 @@ func TestChainPreflight(t *testing.T) {
 	clips := []string{src, short}
 	check := PreflightOptions{SampleSeconds: 0.6}
 	dst := filepath.Join(dir, "keep.mp4")
-	enc := EncodeOptions{CRF: 22, VideoBitrate: "100k", MaxRate: "500k", BufSize: "1M", OnProgress: func(Progress) error { t.Error("预检不应回调"); return nil }}
+	enc := EncodeOptions{CRF: 22, VideoBitrate: "100k", AudioBitrate: "96k", MaxRate: "500k", BufSize: "1M", OnProgress: func(Progress) error { t.Error("预检不应回调"); return nil }}
 	play := PlayOptions{Width: 96, End: 1.6}
 	filters := VideoFilterChain{Fit: &FitOptions{Width: 96, Height: 64}}
 	xf := XfadeOptions{Clips: clips, Transitions: []Transition{{Type: Fade, Duration: 0.4}}}
@@ -4198,6 +4198,146 @@ func TestChainPreflight(t *testing.T) {
 				t.Fatalf("正式编码与预检不一致 %+v %v", info, err)
 			}
 		})
+	}
+}
+
+func TestAudioBitrateOptions(t *testing.T) {
+	for _, rate := range []string{"96000", "96k", "0.096M", "128Ki"} {
+		enc := EncodeOptions{AudioBitrate: rate}
+		if err := enc.validateRates(); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{enc.codecArgs(), enc.outputArgs()} {
+			i := slices.Index(args, "-b:a")
+			if i < 0 || i+1 >= len(args) || args[i+1] != rate {
+				t.Fatalf("未传递音频码率 %v", args)
+			}
+		}
+	}
+	if slices.Contains((EncodeOptions{}).codecArgs(), "-b:a") {
+		t.Fatal("零值不应设置音频码率")
+	}
+	f := &FFmpeg{}
+	check := func(err error) {
+		t.Helper()
+		var e *EncodeError
+		if !errors.Is(err, ErrEncodingUnsupported) || !errors.As(err, &e) || e.Stage != StageOptions || e.Output != OutputUntouched {
+			t.Fatalf("应在执行前拒绝: %v", err)
+		}
+	}
+	for _, enc := range []EncodeOptions{
+		{AudioBitrate: "0k"}, {AudioBitrate: "-96k"}, {AudioBitrate: "96kbps"},
+		{AudioBitrate: "0.1"}, {AudioBitrate: "99999999999G"}, {AudioBitrate: "NaN"},
+		{AudioBitrate: "96k", AudioCodec: AudioCopy}, {AudioBitrate: "96k", AudioCodec: AudioPCM},
+		{AudioBitrate: "96k", AudioCodec: AudioFLAC}, {AudioBitrate: "96k", AudioCodec: "unknown"},
+	} {
+		_, err := f.PreflightSpeedOpts("in", 2, PlayOptions{}, "out", enc, PreflightOptions{})
+		check(err)
+		check(f.Reverse("in", "out", enc))
+	}
+	check(f.Concat([]string{"a", "b"}, "out", EncodeOptions{VideoCodec: VideoCopy, AudioBitrate: "96k"}))
+	for _, log := range []string{"Unknown encoder 'libopus'", "[aost#0:1 @ 0] Unknown encoder 'aac'\nError opening output files: Encoder not found"} {
+		if stage, reason := diagnoseEncoding(VideoNVENC, log, "", ""); stage != StageOptions || reason != ProbeDependencyMissing {
+			t.Fatalf("音频编码器缺失分类错误 %s %s", stage, reason)
+		}
+	}
+	_, err := f.PreflightReverseOpts("in", PlayOptions{}, "out", EncodeOptions{AudioBitrate: "96k", ExtraArgs: []string{"-b:a", "64k"}}, PreflightOptions{})
+	check(err)
+}
+
+func TestAudioBitratePlay(t *testing.T) {
+	f := testFF(t)
+	dir := outDir(t)
+	src := filepath.Join(dir, "tone.mp4")
+	_, err := f.run(f.ffmpegBin(), []string{"-f", "lavfi", "-i", "testsrc=size=128x72:rate=30",
+		"-f", "lavfi", "-i", "sine=frequency=440", "-t", "2", "-ac", "2",
+		"-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-y", src})
+	if err != nil {
+		t.Fatal(err)
+	}
+	silent := filepath.Join(dir, "silent.mp4")
+	if err := f.Transcode(src, TranscodeOptions{VideoCodec: VideoCopy, Mute: true}, silent); err != nil {
+		t.Fatal(err)
+	}
+	p := PlayOptions{End: 2}
+	check := PreflightOptions{SampleSeconds: 0.5}
+	enc := EncodeOptions{VideoCodec: VideoH264, VideoBitrate: "700k", AudioBitrate: "96k"}
+	for _, tc := range []struct {
+		name, input string
+		speed       bool
+		duration    float64
+	}{
+		{"speed", src, true, 1}, {"reverse", src, false, 2},
+		{"silent-speed", silent, true, 1}, {"silent-reverse", silent, false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := filepath.Join(outDir(t), "result.mp4")
+			var r PreflightResult
+			var err error
+			if tc.speed {
+				r, err = f.PreflightSpeedOpts(tc.input, 2, p, out, enc, check)
+			} else {
+				r, err = f.PreflightReverseOpts(tc.input, p, out, enc, check)
+			}
+			if err != nil || r.Frames <= 0 || r.VideoBitrate != "700k" || slices.Contains(r.Ignored, "AudioBitrate") != (tc.input == silent) {
+				t.Fatalf("预检 %+v %v", r, err)
+			}
+			if _, err := os.Stat(out); !os.IsNotExist(err) {
+				t.Fatalf("预检不应创建成片: %v", err)
+			}
+			if tc.speed {
+				err = f.SpeedOpts(tc.input, 2, p, out, enc)
+			} else {
+				err = f.ReverseOpts(tc.input, p, out, enc)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertDuration(t, f, assertFileExists(t, out), tc.duration, 0.1)
+			info, err := f.Probe(out)
+			if err != nil || !info.HasVideo || info.HasAudio != (tc.input == src) {
+				t.Fatalf("音视频流异常 %+v %v", info, err)
+			}
+			if info.HasAudio && (info.Audio.Codec != "aac" || info.Audio.Bitrate < 80000 || info.Audio.Bitrate > 112000) {
+				t.Fatalf("目标 AAC 96k，实际 %+v", info.Audio)
+			}
+		})
+	}
+	for _, codec := range []AudioCodec{AudioMP3, AudioOpus, AudioVorbis, AudioAC3} {
+		candidate := enc
+		candidate.AudioCodec = codec
+		if _, err := f.PreflightReverseOpts(src, p, src, candidate, check); err != nil {
+			var failure *EncodeError
+			if errors.As(err, &failure) && failure.Reason == ProbeDependencyMissing {
+				t.Logf("当前构建缺少 %s", codec)
+				continue
+			}
+			t.Fatalf("%s: %v", codec, err)
+		}
+		if codec == AudioOpus {
+			// 语法合法但超出双声道 libopus 的范围，验证样本实际传入了 -b:a。
+			candidate.AudioBitrate = "900k"
+			_, err := f.PreflightReverseOpts(src, p, src, candidate, check)
+			if !errors.Is(err, ErrEncodingUnsupported) || errors.Is(err, ErrEncoderInit) {
+				t.Fatalf("未识别 libopus 码率限制: %v", err)
+			}
+		}
+	}
+	replaced := filepath.Join(dir, "replaced.mp4")
+	if err := f.ReplaceAudio(silent, src, false, replaced, enc); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := f.Probe(replaced); err != nil || !info.HasAudio || info.Audio.Bitrate < 80000 || info.Audio.Bitrate > 112000 {
+		t.Fatalf("替换音轨后码率异常 %+v %v", info, err)
+	}
+	enc.OnProgress = func(Progress) error { return context.Canceled }
+	err = f.SpeedOpts(src, 2, p, silent, enc)
+	var e *EncodeError
+	if !errors.Is(err, context.Canceled) || !errors.As(err, &e) || e.Stage != StageCanceled || e.Output != OutputUntouched {
+		t.Fatalf("取消失败 %v", err)
+	}
+	if info, err := f.Probe(silent); err != nil || info.HasAudio {
+		t.Fatalf("取消改动了原文件 %v", err)
 	}
 }
 

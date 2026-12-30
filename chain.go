@@ -7,6 +7,7 @@ type chainPlan struct {
 	args       []string
 	duration   float64
 	sample     float64
+	noAudio    bool
 	unverified []string
 }
 
@@ -44,6 +45,10 @@ func (f *FFmpeg) processChain(enc EncodeOptions, output string, check *Preflight
 	}
 	if err := build(&plan); err != nil {
 		return fail(err)
+	}
+	if plan.noAudio && enc.AudioBitrate != "" {
+		r.Ignored = append(r.Ignored, "AudioBitrate")
+		enc.AudioBitrate = ""
 	}
 	args := plan.args
 	if check != nil {
@@ -114,6 +119,7 @@ func (f *FFmpeg) buildPlay(plan *chainPlan, input string, speed float64, p PlayO
 		plan.unverified = append(plan.unverified, "reverse_full_buffer")
 	}
 	plan.args = prep.playArgs(input, p, enc, video, audio, info.HasAudio)
+	plan.noAudio = !info.HasAudio
 	return nil
 }
 

@@ -206,6 +206,7 @@ func (f *FFmpeg) buildComposeGridOpts(plan *chainPlan, clips []string, o GridOpt
 	// Shortest：以最短输入为准，超出部分截断（默认以最长为准，短画面定格）
 
 	plan.args = args
+	plan.noAudio = kept == 0
 	plan.duration = outDur
 	if o.Shortest {
 		plan.limit(outDur)
@@ -400,6 +401,7 @@ func (f *FFmpeg) buildPictureInPicture(plan *chainPlan, main, pip string, opts P
 	// 以主画面时长为准
 
 	plan.args = args
+	plan.noAudio = !wantMain && !wantPip
 	plan.limit(mainInfo.Duration)
 	return nil
 }

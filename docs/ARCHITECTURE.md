@@ -122,6 +122,17 @@ go test -count=1 -v -run '^Test(MediaContracts|Chain|RateControl|Safe|VersionCac
 本机结果只说明被测引擎与设备接受了对应参数。QSV、AMF、VAAPI 未验证真机成功路径。
 发布时按实际部署的二进制和用户权限重新执行预检。
 
+### v1.10.0 处理链音频码率（#13）
+
+处理链根据音轨映射设置 `chainPlan.noAudio`。未映射音轨时跳过 `AudioBitrate` 并在预检中记录忽略项。
+正式执行和试编码均通过 `EncodeOptions.appendAudioArgs` 生成音频参数。可用
+`go test -count=1 -v -run '^Test(AudioBitrate|ChainPreflight)' .` 复测。
+
+上述三套 Windows 构建和 WSL 的 FFmpeg 8.1 均通过了变速、倒放、有声和无声样本、
+取消保护及超出双声道 Opus 码率范围的错误检查。对同一段 2 秒双声道测试音指定 AAC 96k，
+Windows 4.4.4 的变速和倒放结果约为 84–85 kbps，两套 8.1.2 约为 96–97 kbps。
+这些数值只反映该样本，按体积计算时应为音频码率波动与封装开销留出余量。
+
 ## 5. tools/build-ffmpeg
 
 与本库能力面对齐的 ffmpeg/ffprobe 白名单裁剪自编译：encoder/muxer 白名单
