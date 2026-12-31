@@ -27,7 +27,7 @@ type EncodeOptions struct {
 	// AudioRate 音频采样率，默认 44100
 	AudioRate int
 	// AudioBitrate 目标音频码率，如 "96k"。空值由编码器决定，无音轨时不生成音轨。
-	// 支持 AAC、MP3、Opus、Vorbis、AC3，不适用于流复制或无损编码。Since v1.10.0.
+	// 支持 AAC（至少 1k）、MP3、Opus、Vorbis、AC3，不适用于流复制或无损编码。Since v1.10.0.
 	AudioBitrate string
 	// CRF 恒定质量，0 表示不指定
 	CRF int
@@ -184,21 +184,26 @@ func (o EncodeOptions) validateRates() error {
 		default:
 			return fmt.Errorf("%w: %s 不支持指定 AudioBitrate", ErrEncodingUnsupported, o.AudioCodec)
 		}
-		if !validAudioBitrate(o.AudioBitrate) {
-			return fmt.Errorf("%w: AudioBitrate 必须是正码率，例如 96000 或 96k", ErrEncodingUnsupported)
+		bps := audioBitrateBPS(o.AudioBitrate)
+		if bps < 1 || bps > math.MaxInt32 {
+			return fmt.Errorf("%w: AudioBitrate 超出范围或格式无效，例如 96000 或 96k", ErrEncodingUnsupported)
+		}
+		// Windows FFmpeg 4.4.4 在极低 AAC 码率下可能异常退出，常见原因是漏写 k。
+		if (o.AudioCodec == "" || o.AudioCodec == AudioAAC) && bps < 1000 {
+			return fmt.Errorf("%w: AAC 的 AudioBitrate 至少为 1k，请检查单位（如 96k）", ErrEncodingUnsupported)
 		}
 	}
 	return validateRates(o.videoCodec(), o.MaxRate, o.BufSize, o.VideoBitrate, o.RateControl)
 }
 
-func validAudioBitrate(rate string) bool {
+func audioBitrateBPS(rate string) float64 {
 	if !ratePattern.MatchString(rate) {
-		return false
+		return 0
 	}
 	number := strings.TrimRight(rate, "kKMGi")
 	value, err := strconv.ParseFloat(number, 64)
 	if err != nil {
-		return false
+		return 0
 	}
 	// FFmpeg 以 bps 接收码率。避免小数下溢到默认值或超出音频编码器的整数范围。
 	base := 1000.0
@@ -213,5 +218,5 @@ func validAudioBitrate(rate string) bool {
 	case "G", "Gi":
 		value *= base * base * base
 	}
-	return value >= 1 && value <= math.MaxInt32
+	return value
 }

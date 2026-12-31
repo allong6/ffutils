@@ -216,8 +216,13 @@ func diagnoseEncoding(codec VideoCodec, log, inputPath, outputPath string) (Enco
 	if contains("unknown encoder '", "encoder not found") {
 		return StageOptions, ProbeDependencyMissing
 	}
-	if contains("the bit rate ") && contains("is unsupported") {
-		return StageOptions, ProbeUnsupported
+	for _, line := range strings.Split(log, "\n") {
+		if strings.Contains(line, "[libvorbis @") && strings.Contains(line, "encoder setup failed") {
+			return StageOptions, ProbeUnsupported
+		}
+		if strings.Contains(line, "the bit rate ") && strings.Contains(line, "is unsupported") {
+			return StageOptions, ProbeUnsupported
+		}
 	}
 	if contains("error opening output files: no such file or directory", "error opening output files: is a directory",
 		"error opening output files: read-only file system", "error opening output files: input/output error") {

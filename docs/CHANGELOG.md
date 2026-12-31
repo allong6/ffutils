@@ -13,11 +13,14 @@ ffutils 的全部功能更新、方法变更与废弃都记录在本文件，供
 
 ## Unreleased
 
-### v1.10.0 计划更新
+（暂无）
+
+## v1.10.0（2026-12-31）
 
 - [#13](https://github.com/allong6/ffutils/issues/13) 新增 `EncodeOptions.AudioBitrate`。按体积变速或倒放时，将 `ExtraArgs: []string{"-b:a", "96k"}` 改为 `AudioBitrate: "96k"`，配合 `VideoBitrate: "700k"` 即可共用正式编码和处理链预检参数。若使用位置参数初始化 `EncodeOptions`，请改用带字段名的写法。
 - 空值沿用编码器默认值。处理链无输出音轨时，预检将传入的 `AudioBitrate` 列入 `Ignored`。预检仍拒绝任意 `ExtraArgs`。目标码率用于预算，实际体积、平均码率和整段音质取决于内容、编码器和封装。
-- 非法音频码率、配合音频复制或不支持的编码器、`Concat` 整流复制时指定音频码率，均在执行前返回 `ErrEncodingUnsupported`。明确缺失音频编码器或报告不支持的 Opus 码率时，错误归为参数或依赖问题，避免触发视频硬编回退。详见 [API 说明](API.md#处理链音频码率)。
+- 非法音频码率、配合音频复制或不支持的编码器、`Concat` 复制全部流时指定音频码率，均在执行前返回 `ErrEncodingUnsupported`。为避免 Windows FFmpeg 4.4.4 在极低码率下异常退出，`EncodeOptions` 的显式 AAC 码率至少为 `1k`。96 kbps 请填写 `"96k"` 或 `"96000"`。
+- 缺少音频编码器、Opus 拒绝码率或 Vorbis 报告编码参数设置失败时，返回可匹配 `ErrEncodingUnsupported` 的错误，避免误判为空输出或视频硬编失败。详见 [API 说明](API.md#处理链音频码率)。
 
 ## v1.9.0（2026-12-30）
 

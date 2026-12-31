@@ -4202,7 +4202,7 @@ func TestChainPreflight(t *testing.T) {
 }
 
 func TestAudioBitrateOptions(t *testing.T) {
-	for _, rate := range []string{"96000", "96k", "0.096M", "128Ki"} {
+	for _, rate := range []string{"1k", "96000", "96k", "0.096M", "128Ki"} {
 		enc := EncodeOptions{AudioBitrate: rate}
 		if err := enc.validateRates(); err != nil {
 			t.Fatal(err)
@@ -4217,6 +4217,9 @@ func TestAudioBitrateOptions(t *testing.T) {
 	if slices.Contains((EncodeOptions{}).codecArgs(), "-b:a") {
 		t.Fatal("零值不应设置音频码率")
 	}
+	if err := (EncodeOptions{AudioCodec: AudioOpus, AudioBitrate: "500"}).validateRates(); err != nil {
+		t.Fatalf("AAC 的最低码率不应影响 Opus: %v", err)
+	}
 	f := &FFmpeg{}
 	check := func(err error) {
 		t.Helper()
@@ -4227,6 +4230,7 @@ func TestAudioBitrateOptions(t *testing.T) {
 	}
 	for _, enc := range []EncodeOptions{
 		{AudioBitrate: "0k"}, {AudioBitrate: "-96k"}, {AudioBitrate: "96kbps"},
+		{AudioBitrate: "1"}, {AudioBitrate: "96"}, {AudioCodec: AudioAAC, AudioBitrate: "0.999k"},
 		{AudioBitrate: "0.1"}, {AudioBitrate: "99999999999G"}, {AudioBitrate: "NaN"},
 		{AudioBitrate: "96k", AudioCodec: AudioCopy}, {AudioBitrate: "96k", AudioCodec: AudioPCM},
 		{AudioBitrate: "96k", AudioCodec: AudioFLAC}, {AudioBitrate: "96k", AudioCodec: "unknown"},
@@ -4314,12 +4318,13 @@ func TestAudioBitratePlay(t *testing.T) {
 			}
 			t.Fatalf("%s: %v", codec, err)
 		}
-		if codec == AudioOpus {
-			// 语法合法但超出双声道 libopus 的范围，验证样本实际传入了 -b:a。
+		if codec == AudioOpus || codec == AudioVorbis {
+			// 语法合法但超出双声道编码范围，验证样本实际传入了 -b:a。
 			candidate.AudioBitrate = "900k"
 			_, err := f.PreflightReverseOpts(src, p, src, candidate, check)
-			if !errors.Is(err, ErrEncodingUnsupported) || errors.Is(err, ErrEncoderInit) {
-				t.Fatalf("未识别 libopus 码率限制: %v", err)
+			var failure *EncodeError
+			if !errors.Is(err, ErrEncodingUnsupported) || !errors.As(err, &failure) || failure.Stage != StageOptions || failure.Output != OutputUntouched {
+				t.Fatalf("未识别 %s 码率限制: %v", codec, err)
 			}
 		}
 	}
