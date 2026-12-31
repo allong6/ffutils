@@ -21,12 +21,13 @@
 
 ```bash
 go vet ./... && go build ./...   # 每次改动后必须通过
-go test ./...                    # 集成测试（130+ 用例，覆盖全部公开 API）
+go test ./...                    # 日常集成测试，发版前另须完成下方双平台全量测试
 ```
 
-- 测试依赖本地资源：`bin/` 下放 `ffmpeg.exe`/`ffprobe.exe`，`test/` 下放
-  测试素材（1/2/3.mp4 等常驻）。两者均不入库、缺失时测试自动 skip；
-  可以是实体目录，也可以用符号链接共享其他工作副本的资源（当前即如此）。
+- 测试依赖本地资源。Windows 在 `bin/` 下放 `ffmpeg.exe` 和 `ffprobe.exe`，
+  WSL Linux 在 `bin/` 下放可执行的 Linux 版 `ffmpeg` 和 `ffprobe`。
+  `test/` 下放测试素材。两个目录均不入库，可用符号链接共享其他工作副本的资源。
+  资源缺失时相关测试会自动跳过。
 - 新增公开方法必须配 1-3 个测试用例（ffutils_test.go），自动断言能断言的
   一切：输出文件存在且非空、时长与理论值误差、分辨率、编码器、流类型。
   用 `assertDuration` / `assertFileExists` / `outDir` / `testFF` 辅助函数。
@@ -54,8 +55,23 @@ go test ./...                    # 集成测试（130+ 用例，覆盖全部公�
    不删；废弃 API 至少保留两个 MINOR 版本，移除须升 MAJOR 且在
    CHANGELOG 给出迁移示例。
 
-发版流程：CHANGELOG 定稿 → `go vet && go build && go test` 全绿 →
-`git tag vX.Y.Z` → `git push --tags`。
+### 每次发版必做：Windows 和 WSL Linux 双平台全量测试
+
+1. 定稿 CHANGELOG 后，在 Windows 和 WSL Linux 上对**同一待发布提交**分别执行
+   `go vet ./...` 和 `go build ./...`，再从仓库根目录运行对应的全量测试。
+
+   | 运行环境 | 全量测试命令 |
+   |---|---|
+   | Windows 原生 PowerShell | `go test -count=1 -v -timeout 35m ./...` |
+   | WSL Linux 终端（Linux 版 Go，启用竞态检测） | `go test -race -count=1 -v -timeout 35m ./...` |
+
+2. 逐平台记录提交号、Go 和 FFmpeg 版本、通过数、失败数、跳过数及每项跳过原因。
+   仅允许因平台不适用或硬件不可用而跳过的用例，例如缺少 VAAPI 渲染节点时的真机转码。
+   缺少工具、素材或权重导致的跳过须补齐资源后重跑该平台全量测试。
+3. **两个平台均通过检查、构建和全量测试，且无竞态报告，才能打标签和发布。**
+   任一平台未完成、测试失败或仍有未核实的跳过项，均须暂停发布。交叉编译、专项测试
+   和缓存结果均不能替代全量实测。待发布提交有变化时，须在两个平台重新验证。
+4. 对验证通过的提交执行 `git tag vX.Y.Z`，再执行 `git push --tags`。
 
 ## Issue 工作流（下游需求入口）
 
